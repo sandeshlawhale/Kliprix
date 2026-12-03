@@ -5,6 +5,7 @@ The source adapter copies ffmpeg-generated media, Whisper is a fake runner, and 
 a fake completion (docs/12: the LLM is mocked in tests only)."""
 
 import json
+import re
 import shutil
 import threading
 import time
@@ -115,18 +116,30 @@ class FakeWhisper:
         return [Segment(start=offset_s, end=offset_s + length, text="words", words=words)], "en"
 
 
+REGION = re.compile(r"^Candidate (\d+): region ([\d.]+)-([\d.]+) s", re.MULTILINE)
+
+
+def fake_clip(candidate: int | None, start: float, end: float, title: str, score: float) -> Any:
+    return {
+        "candidate_id": candidate, "start": start, "end": end, "title": title,
+        "youtube_title": f"{title} #shorts", "youtube_description": "desc",
+        "hashtags": ["#test", "#fake", "#shorts"], "linkedin_post": "post", "reason": "why",
+        "score": score,
+    }  # fmt: skip
+
+
 def fake_completion(**kwargs: Any) -> Any:
-    # One clip with LLM metadata; the backend fills the rest from candidates. No candidate id,
-    # so the pick does not depend on which window the signal weights rank first.
-    text = (
-        '{"clips":[{"candidate_id":null,"start":30,"end":70,"title":"Fake LLM pick",'
-        '"youtube_title":"Fake LLM pick #shorts","youtube_description":"desc",'
-        '"hashtags":["#test","#fake","#shorts"],"linkedin_post":"post","reason":"why",'
-        '"score":0.9}]}'
-    )
+    # A fixed clip with the top score (no candidate id, so it does not depend on which window
+    # the signal weights rank first), then one clip per candidate in the prompt: since D-071
+    # the backend no longer fills open slots, so every clip must come from the LLM.
     user = str(kwargs["messages"][-1]["content"])
+    clips = [fake_clip(None, 30, 70, "Fake LLM pick", 0.95)]
+    for match in REGION.finditer(user):
+        index, start, end = int(match[1]), float(match[2]), float(match[3])
+        clips.append(fake_clip(index, start, min(end, start + 40), f"Fake pick {index}", 0.8))
+    text = json.dumps({"clips": clips})
     if "\nClips:\n" in user:
-        # The title step (D-043) for the clips the backend filled.
+        # The title step (D-043) for clips without LLM text (custom clips, D-061).
         ids = [int(line.split()[1].rstrip(":")) for line in user.splitlines()
                if line.startswith("Clip ")]  # fmt: skip
         text = json.dumps({"clips": [{"id": i, "title": f"Fake title {i}"} for i in ids]})

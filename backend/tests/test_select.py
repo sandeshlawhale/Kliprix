@@ -1,9 +1,9 @@
-"""Select stage: validation and repair of LLM clips, fallback fill, and selection.json."""
+"""Select stage: validation and repair of LLM clips, the quality bar (D-071), and
+selection.json."""
 
-import itertools
 from pathlib import Path
 
-from app.config import SPEECH_FLOOR
+from app.config import CLIP_QUALITY_MIN, SPEECH_FLOOR
 from app.core.errors import AppError, ErrorCode
 from app.llm.schemas import LlmClip, SelectionAnswer, TitleAnswer, TitleText
 from app.pipeline.candidates import Candidate, SignalScores
@@ -25,6 +25,7 @@ from app.pipeline.select import (
     select_more,
     truncate_words,
     with_context,
+    write_titles,
 )
 from app.pipeline.sound import SoundEvents
 from app.pipeline.transcribe import Segment, TranscriptFile, Word
@@ -131,7 +132,7 @@ def test_times_clamped_to_candidate_region_and_video() -> None:
     assert clip.start >= 870.0
 
 
-def test_overlapping_and_close_clips_are_dropped_and_filled() -> None:
+def test_overlapping_and_close_clips_are_dropped_and_not_filled() -> None:
     answer = SelectionAnswer(
         clips=[
             llm(start=100.0, end=150.0, score=0.9),
@@ -140,29 +141,14 @@ def test_overlapping_and_close_clips_are_dropped_and_filled() -> None:
         ]
     )
     result = build_selection(answer, CANDIDATES, FACTS, None, 3, extended=False)
-    assert len(result.clips) == 3
-    starts = sorted(clip.start for clip in result.clips)
-    for first, second in itertools.pairwise(starts):
-        assert second - first >= 30
-    fallback = [clip for clip in result.clips if clip.reason.startswith("Picked from")]
-    assert len(fallback) == 2
+    # D-071: open slots stay open; no clip is made from a candidate the LLM did not choose.
+    assert len(result.clips) == 1
+    assert result.clips[0].from_llm
 
 
-def test_fallback_when_llm_returns_nothing() -> None:
+def test_no_clips_when_llm_returns_nothing() -> None:
     result = build_selection(SelectionAnswer(clips=[]), CANDIDATES, FACTS, transcript(), 5, False)
-    assert len(result.clips) == 5
-    first = result.clips[0]
-    # D-043: never the first words of the transcript; the title step replaces this text.
-    assert first.title == "Highlight at 01:40"
-    assert first.from_llm is False
-    assert len(first.hashtags) == 3
-    assert 25 <= first.end - first.start <= 60
-
-
-def test_fallback_title_without_speech() -> None:
-    result = build_selection(SelectionAnswer(clips=[]), CANDIDATES, FACTS, None, 1, False)
-    assert result.clips[0].title == "Highlight at 01:40"
-    assert "My Stream" in result.clips[0].youtube_description
+    assert result.clips == []
 
 
 def test_never_more_than_requested() -> None:
@@ -256,8 +242,7 @@ def test_clips_already_made_block_new_ones() -> None:
     # A clip exists at 300-360: candidate 1 (300-360) and anything within 30 s are refused.
     answer = SelectionAnswer(clips=[llm(candidate_id=1, start=310.0, end=350.0)])
     result = build_selection(answer, CANDIDATES, FACTS, None, 2, False, taken=[(300.0, 360.0)])
-    assert [clip.start for clip in result.clips] == [100.0, 500.0]
-    assert all(clip.reason.startswith("Picked from") for clip in result.clips)
+    assert result.clips == []
 
 
 def test_select_more_lists_clips_already_made() -> None:
@@ -268,19 +253,9 @@ def test_select_more_lists_clips_already_made() -> None:
     )  # fmt: skip
     assert fake.calls == 1
     assert "Clips already made (do not repeat these moments): 05:00-06:00" in fake.last_user
-    assert [clip.start for clip in clips] == [100.0]
+    assert clips == []
     assert select_more(FACTS, [], None, [], count=1, extended=False, client=fake) == []  # type: ignore[arg-type]
     assert fake.calls == 1
-
-
-def test_fallback_skips_windows_without_speech() -> None:
-    silent = cand(300, 0.9).model_copy(
-        update={"signals": SignalScores(chat=0.9, audio=0.4, motion=0.0, speech=0.0)}
-    )
-    result = build_selection(
-        SelectionAnswer(clips=[]), [silent, cand(100, 0.5)], FACTS, transcript(), 2, False
-    )
-    assert [clip.start for clip in result.clips] == [100.0]
 
 
 class FakeClient:
@@ -316,27 +291,57 @@ class FakeClient:
         return self.answer
 
 
-def test_title_step_writes_text_for_fallback_clips_only() -> None:
-    fake = FakeClient(SelectionAnswer(clips=[llm()]))
-    clips = run_select_clips(fake, count=3)
+def hand_picked(start: float) -> SelectionClip:
+    return SelectionClip(
+        start=start, end=start + 30, title=f"Highlight at {start:.0f}", youtube_title="",
+        youtube_description="", hashtags=[], linkedin_post="", reason="Picked by hand.",
+        score=1.0, from_llm=False,
+    )  # fmt: skip
+
+
+def test_title_step_writes_text_for_clips_without_llm_text_only() -> None:
+    fake = FakeClient(SelectionAnswer(clips=[]))
+    written = run_select_clips(FakeClient(SelectionAnswer(clips=[llm()])), count=1)[0]
+    clips = write_titles([written, hand_picked(300)], FACTS, transcript(), Evidence(), fake)  # type: ignore[arg-type]
     assert fake.title_calls == 1
-    assert clips[0].title == "Nice play"
-    assert [c.title for c in clips[1:]] == ["Look at that play 1", "Look at that play 2"]
+    assert [c.title for c in clips] == ["Nice play", "Look at that play 1"]
     assert all(c.from_llm for c in clips)
     assert "Clip 1:" in fake.last_title_user and "Clip 0:" not in fake.last_title_user
 
 
 def test_title_step_failure_keeps_plain_titles() -> None:
-    fake = FakeClient(SelectionAnswer(clips=[llm()]), titles_fail=True)
-    clips = run_select_clips(fake, count=3)
-    assert [c.title for c in clips[1:]] == ["Highlight at 05:00", "Highlight at 08:20"]
-    assert [c.from_llm for c in clips] == [True, False, False]
+    fake = FakeClient(SelectionAnswer(clips=[]), titles_fail=True)
+    clips = write_titles([hand_picked(300)], FACTS, transcript(), Evidence(), fake)  # type: ignore[arg-type]
+    assert [(c.title, c.from_llm) for c in clips] == [("Highlight at 300", False)]
 
 
 def test_no_title_call_when_the_llm_wrote_every_clip() -> None:
     fake = FakeClient(SelectionAnswer(clips=[llm()]))
     run_select_clips(fake, count=1)
     assert fake.title_calls == 0
+
+
+def test_quality_bar_keeps_only_clips_that_pass() -> None:
+    """D-071: up to N clips that pass; a clip under CLIP_QUALITY_MIN is dropped, never filled."""
+    answer = SelectionAnswer(
+        clips=[
+            llm(candidate_id=0, start=110.0, end=150.0, score=0.95, title="Great one"),
+            llm(candidate_id=2, start=510.0, end=550.0, score=CLIP_QUALITY_MIN - 0.05,
+                title="Weak one"),
+            llm(candidate_id=3, start=710.0, end=750.0, score=CLIP_QUALITY_MIN, title="Just ok"),
+        ]
+    )  # fmt: skip
+    fake = FakeClient(answer)
+    clips = run_select_clips(fake, count=5)
+    assert [c.title for c in clips] == ["Great one", "Just ok"]
+    assert [c.llm_score for c in clips] == [0.95, CLIP_QUALITY_MIN]
+    assert all(c.verdict == "no review" for c in clips)
+    assert fake.title_calls == 0
+
+
+def test_quality_bar_may_leave_no_clip() -> None:
+    fake = FakeClient(SelectionAnswer(clips=[llm(score=0.3)]))
+    assert run_select_clips(fake, count=3) == []
 
 
 def run_select_clips(fake: FakeClient, count: int) -> list[SelectionClip]:

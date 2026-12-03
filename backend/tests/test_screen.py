@@ -14,7 +14,7 @@ from app.config import SCREEN_FLOOR, SCREEN_MODEL_REVISION
 from app.core.errors import AppError, ErrorCode
 from app.core.hardware import MemoryInfo
 from app.pipeline import screen as screen_module
-from app.pipeline.candidates import Candidate, SignalScores, find_candidates
+from app.pipeline.candidates import find_candidates
 from app.pipeline.screen import (
     Labels,
     ScreenFile,
@@ -28,7 +28,6 @@ from app.pipeline.screen import (
     screen_factor,
     window_shares,
 )
-from app.pipeline.select import VideoFacts, fallback_clip
 from app.pipeline.signals import SignalFile
 
 FFMPEG = shutil.which("ffmpeg")
@@ -118,17 +117,6 @@ def test_menu_peaks_lose_their_score_and_get_no_coverage() -> None:
     coverage = [item.peak_t for item in items if item.source == "coverage"]
     assert coverage
     assert all(not 700 <= peak < 900 for peak in coverage)
-
-
-def test_no_fallback_clip_from_a_menu_window() -> None:
-    facts = VideoFacts(title="t", channel=None, duration_s=1000.0)
-    menu = Candidate(
-        peak_t=125, start=100, end=160, score=0.5, signals=SignalScores(audio=0.5),
-        screen={"gameplay": 0.2, "menu": 0.8},
-    )  # fmt: skip
-    game = menu.model_copy(update={"screen": {"gameplay": 0.9, "menu": 0.1}})
-    assert fallback_clip(menu, facts, []) is None
-    assert fallback_clip(game, facts, []) is not None
 
 
 class _FakeSession:

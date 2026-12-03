@@ -35,6 +35,7 @@ from app.pipeline.audio import AUDIO_FILE_NAME, ensure_audio_wav, run_audio
 from app.pipeline.candidates import Candidate, find_candidates, run_candidates
 from app.pipeline.chat import load_cached as load_chat
 from app.pipeline.chat import run_chat
+from app.pipeline.clip_picks import ClipPick, record_picks
 from app.pipeline.download import load_cached as load_download
 from app.pipeline.download import max_download_height, run_download
 from app.pipeline.hinglish import to_hinglish
@@ -121,6 +122,24 @@ SOURCE_GONE_MESSAGE = (
 
 
 _T = TypeVar("_T")
+
+
+def quality_note(made: int, asked: int) -> str:
+    """The video's note when fewer clips than asked met the quality bar (D-071)."""
+    if made == 0:
+        return "No moment met the quality bar. Try More clips."
+    return f"{made} of {asked} clips met the quality bar. Try More clips for more."
+
+
+def more_found_note(made: int, asked: int, had_candidates: bool) -> str:
+    """The More clips note (D-034, D-071): how many were added, and how many of the asked
+    met the quality bar when fewer did."""
+    if not had_candidates:
+        return "No new moments were found that do not overlap the clips you have."
+    if made == 0:
+        return "No new moment met the quality bar."
+    added = f"{made} more clip{'s' if made != 1 else ''} added."
+    return added if made >= asked else f"{added} {made} of {asked} asked met the quality bar."
 
 
 @dataclass(frozen=True)
@@ -266,7 +285,11 @@ class VideoPipeline:
         )  # fmt: skip
 
         self._stage("clips")
-        self._finish_with_clips(selection.clips, all_words(transcript), style, client, None)
+        if len(selection.clips) < count:
+            self._add_note(quality_note(len(selection.clips), count))
+        self._finish_with_clips(
+            selection.clips, all_words(transcript), style, client, None, origin="first run"
+        )
 
     def run_more(self, count: int) -> None:
         """Up to `count` more clips for a video whose download is still on disk (D-034).
@@ -342,12 +365,11 @@ class VideoPipeline:
             )  # fmt: skip
             words = all_words(transcript)
         self._stage("clips")
-        found = (
-            f"{len(chosen)} more clip{'s' if len(chosen) != 1 else ''} added."
-            if chosen
-            else "No new moments were found that do not overlap the clips you have."
-        )
-        self._finish_with_clips(chosen, words, style, client, f"{MORE_NOTE_PREFIX} {found}")
+        self._finish_with_clips(
+            chosen, words, style, client,
+            f"{MORE_NOTE_PREFIX} {more_found_note(len(chosen), count, bool(candidates))}",
+            origin="more clips",
+        )  # fmt: skip
 
     def run_custom(self, start: float, end: float) -> None:
         """One clip from a range the user picked on the batch page (D-061).
@@ -404,6 +426,7 @@ class VideoPipeline:
         self._finish_with_clips(
             clips, all_words(transcript), style, client,
             f"{MORE_NOTE_PREFIX} a clip you picked ({clock(start)} to {clock(end)}) was added.",
+            origin="custom",
         )  # fmt: skip
 
     def _finish_with_clips(
@@ -413,10 +436,13 @@ class VideoPipeline:
         style: dict[str, Any],
         client: LlmClient | None,
         more_note: str | None,
+        *,
+        origin: str,
     ) -> None:
         """Create clips (after the video's existing ones) with their caption words, queue
         their renders, and mark the video done. The first run creates clips only once, so a
-        resumed job never doubles them. `more_note` (D-034) replaces the previous one."""
+        resumed job never doubles them. `more_note` (D-034) replaces the previous one. Why
+        each clip was made goes to `clip_picks.json` (D-071, `origin` names the run)."""
         language = str(style.get("caption_language", "en"))
         with self.ctx.session_factory() as session:
             video_row = repo.get_video(session, self.video_id)
@@ -439,6 +465,12 @@ class VideoPipeline:
                             clip_words, partial(transliterate_words, client)
                         ).words
                     self._create_clip(session, video_row, first + offset, clip, clip_words, style)
+                record_picks(
+                    self.ctx.video_dir(self.video_id), first,
+                    [ClipPick(start=c.start, end=c.end, llm_score=c.llm_score, score=c.score,
+                              verdict=c.verdict, moment_type=c.moment_type, quality=c.quality,
+                              origin=origin) for c in chosen],
+                )  # fmt: skip
             if more_note is not None:
                 base = (video_row.note or "").split(MORE_NOTE_PREFIX)[0].strip()
                 video_row.note = f"{base} {more_note}".strip()

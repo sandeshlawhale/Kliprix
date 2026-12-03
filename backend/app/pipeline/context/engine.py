@@ -357,53 +357,46 @@ class ContextEngine:
     def pick(
         self, placed: Sequence[Placed], count: int, taken: Sequence[tuple[float, float]] = ()
     ) -> list[Placed]:
-        """The best `count` clips: editorial group first, then score; no overlap, no clip
+        """At most `count` clips: editorial group first, then score; no overlap, no clip
         within the minimum gap of another or of `taken`, no duplicates, no clip under
-        CLIP_SCORE_MIN (unless it would be the only one). Clips the reviewer dropped fill
-        the slots still open, so the user gets the count they asked for (D-060)."""
+        CLIP_SCORE_MIN. Clips the reviewer dropped (group 2) are never used, and open slots
+        stay open (D-071, replaces D-060's fill)."""
         chosen: list[Placed] = []
-        for groups in ((0, 1), (2,)):
+        pool = sorted(
+            (p for p in placed if p.moment.group in (0, 1)),
+            key=lambda p: (p.moment.group, -p.score, p.moment.key),
+        )
+        for item in pool:
             if len(chosen) >= count:
                 break
-            if groups == (2,) and chosen:
-                logger.info(
-                    "context filling %d slots from reviewer-dropped drafts", count - len(chosen)
-                )
-            pool = sorted(
-                (p for p in placed if p.moment.group in groups),
-                key=lambda p: (p.moment.group, -p.score, p.moment.key),
+            windows = [(c.start, c.end) for c in chosen] + list(taken)
+            if any(
+                item.start < high + CLIP_MIN_GAP_S and item.end > low - CLIP_MIN_GAP_S
+                for low, high in windows
+            ):
+                continue
+            words = self._words(item.start, item.end)
+            overlap = max(
+                (word_overlap(words, self._words(c.start, c.end)) for c in chosen), default=0.0
             )
-            for item in pool:
-                if len(chosen) >= count:
-                    break
-                windows = [(c.start, c.end) for c in chosen] + list(taken)
-                if any(
-                    item.start < high + CLIP_MIN_GAP_S and item.end > low - CLIP_MIN_GAP_S
-                    for low, high in windows
-                ):
-                    continue
-                words = self._words(item.start, item.end)
-                overlap = max(
-                    (word_overlap(words, self._words(c.start, c.end)) for c in chosen), default=0.0
+            if overlap >= DUPLICATE_WORD_SHARE:
+                logger.info("context duplicate dropped %s", item.moment.key)
+                continue
+            if overlap > 0:
+                item.factors = factors(
+                    item.start,
+                    item.end,
+                    item.resolution,
+                    item.ctx,
+                    item.issues,
+                    item.moment.llm_score,
+                    novelty=1 - overlap,
                 )
-                if overlap >= DUPLICATE_WORD_SHARE:
-                    logger.info("context duplicate dropped %s", item.moment.key)
-                    continue
-                if overlap > 0:
-                    item.factors = factors(
-                        item.start,
-                        item.end,
-                        item.resolution,
-                        item.ctx,
-                        item.issues,
-                        item.moment.llm_score,
-                        novelty=1 - overlap,
-                    )
-                    item.score = round(item.factors.total(), 3)
-                if item.score < CLIP_SCORE_MIN and chosen:
-                    logger.info("context low score dropped %s (%.2f)", item.moment.key, item.score)
-                    continue
-                chosen.append(item)
+                item.score = round(item.factors.total(), 3)
+            if item.score < CLIP_SCORE_MIN:
+                logger.info("context low score dropped %s (%.2f)", item.moment.key, item.score)
+                continue
+            chosen.append(item)
         return chosen
 
     def select(
@@ -468,7 +461,7 @@ class ContextEngine:
             item.notes += [f"critic: {issue}" for issue in verdict.issues]
             if not verdict.worth_sharing and not verdict.valid:
                 dropped.add(item.moment.key)
-        if dropped and len(chosen) > len(dropped):
+        if dropped:
             logger.info("critic dropped %s", sorted(dropped))
             return self.pick([p for p in placed if p.moment.key not in dropped], count, taken)
         return chosen

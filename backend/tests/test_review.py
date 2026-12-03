@@ -8,7 +8,14 @@ import pytest
 
 from app.core.errors import AppError, ErrorCode
 from app.llm.client import user_content
-from app.llm.schemas import ReviewAnswer, ReviewClip, SelectionAnswer, TitleAnswer, TitleText
+from app.llm.schemas import (
+    LlmClip,
+    ReviewAnswer,
+    ReviewClip,
+    SelectionAnswer,
+    TitleAnswer,
+    TitleText,
+)
 from app.pipeline.candidates import Candidate, SignalScores
 from app.pipeline.review import (
     ClipAnalysis,
@@ -214,7 +221,7 @@ def test_round_one_drafts_twice_as_many(tmp_path: Path) -> None:
         ) -> object:
             if schema is SelectionAnswer:
                 systems.append(system)
-                return SelectionAnswer(clips=[])
+                return SelectionAnswer(clips=[draft_answer(0, 0.9), draft_answer(1, 0.5)])
             if schema is ReviewAnswer:
                 return ReviewAnswer(clips=[])
             return TitleAnswer(clips=[])
@@ -224,7 +231,17 @@ def test_round_one_drafts_twice_as_many(tmp_path: Path) -> None:
         client=Llm(), reviewer=reviewer,  # type: ignore[arg-type]
     )  # fmt: skip
     assert "up to 4 moments" in systems[0]
-    assert len(result.clips) == 2
+    # D-071: the 0.5 draft is under the quality bar and nothing fills its slot.
+    assert [(c.llm_score, c.verdict) for c in result.clips] == [(0.9, "not mentioned by reviewer")]
+
+
+def draft_answer(candidate: int, score: float) -> LlmClip:
+    start = 100.0 + 200 * candidate
+    return LlmClip.model_validate({
+        "candidate_id": candidate, "start": start + 5, "end": start + 45, "title": "A draft",
+        "youtube_title": "A draft", "youtube_description": "d", "hashtags": ["#a", "#b", "#c"],
+        "linkedin_post": "p", "reason": "r", "score": score,
+    })  # fmt: skip
 
 
 @pytest.mark.parametrize("value", ["kda", "LOADOUT"])

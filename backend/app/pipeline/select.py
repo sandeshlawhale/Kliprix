@@ -1,5 +1,6 @@
 """Stage 8, select: one LLM call per video picks up to N clips with metadata, then the backend
-validates and repairs them and fills gaps from the remaining candidates (docs/04, 10).
+validates and repairs them. N is a maximum (D-071): open slots are never filled with clips
+the LLM did not choose, and only clips with an LLM score of at least CLIP_QUALITY_MIN stay.
 
 Repairs: times inside the video and the candidate region, whole sentences (D-033), length
 25-90 s (target 30-60, up to 90 only with `needs_extended` in extended mode), no overlap and
@@ -31,6 +32,7 @@ from app.config import (
     CLIP_LEAD_PAD_S,
     CLIP_MIN_GAP_S,
     CLIP_MIN_S,
+    CLIP_QUALITY_MIN,
     CLIP_REGION_MARGIN_S,
     CLIP_STANDARD_MAX_S,
     CLIP_TAIL_PAD_S,
@@ -45,10 +47,8 @@ from app.config import (
     REVIEW_MIN_S,
     REVIEW_STEP_S,
     REVIEW_WORKERS,
-    SCREEN_FALLBACK_MAX_DULL,
     SELECT_SPARES,
     SENTENCE_SNAP_S,
-    SPEECH_FALLBACK_MIN_WPS,
     SPEECH_FLOOR,
     SPEECH_FULL_WPS,
     SPEECH_VIDEO_MIN_WPS,
@@ -82,7 +82,7 @@ from app.pipeline.context.timeline import describe_context
 from app.pipeline.parts import total
 from app.pipeline.review import ClipAnalysis
 from app.pipeline.review import describe as describe_analysis
-from app.pipeline.screen import ScreenFile, describe, dull_share, window_shares
+from app.pipeline.screen import ScreenFile, describe, window_shares
 from app.pipeline.screen_text import ScreenText, texts_between
 from app.pipeline.sentences import (
     first_between,
@@ -161,6 +161,10 @@ class SelectionClip(BaseModel):
     # line the LLM named well before the clip (seconds, or None).
     parts: list[tuple[float, float]] = Field(default_factory=list)
     setup_at: float | None = None
+    # For the rating harness (D-071): the LLM score the quality bar was checked against (the
+    # final `score` is the context engine's) and what the review said about the draft.
+    llm_score: float | None = None
+    verdict: str = ""
 
 
 class SelectionFile(BaseModel):
@@ -369,15 +373,6 @@ def words_between(words: Sequence[Word], start: float, end: float) -> list[Word]
     return [word for word in words if word.end > start and word.start < end]
 
 
-def _signals_text(candidate: Candidate) -> str:
-    parts = [
-        f"{name} {value:.2f}"
-        for name, value in candidate.signals.model_dump().items()
-        if value is not None
-    ]
-    return ", ".join(parts)
-
-
 def repair_clip(
     raw: LlmClip,
     candidates: Sequence[Candidate],
@@ -463,47 +458,6 @@ def rank_by_speech(candidates: Sequence[Candidate], words: Sequence[Word]) -> li
             )
         )
     return sorted(ranked, key=lambda c: -c.score)
-
-
-def fallback_clip(
-    candidate: Candidate, facts: VideoFacts, words: Sequence[Word]
-) -> SelectionClip | None:
-    """A clip made from a candidate window without the LLM (docs/04: fill from candidates).
-    None for a window with too little speech in a video that has speech (D-033): fewer
-    clips beat a clip of a waiting screen."""
-    speech = candidate.signals.speech
-    if speech is not None and speech * SPEECH_FULL_WPS < SPEECH_FALLBACK_MIN_WPS:
-        logger.info("fallback skipped: little speech at %.0f-%.0f", candidate.start, candidate.end)
-        return None
-    if candidate.screen is not None and dull_share(candidate.screen) >= SCREEN_FALLBACK_MAX_DULL:
-        logger.info("fallback skipped: menu screen at %.0f-%.0f", candidate.start, candidate.end)
-        return None
-    window = fit_window(
-        candidate.start, candidate.end, facts.duration_s, CLIP_STANDARD_MAX_S, words
-    )
-    if window is None:
-        return None
-    start, end = with_context(window[0], window[1], CLIP_STANDARD_MAX_S, words)
-    spoken = words_between(words, start, end)
-    title = fallback_title(start)
-    snippet = truncate_words(" ".join(word.text for word in spoken), DESCRIPTION_MAX_CHARS)
-    description = snippet or truncate_words(
-        f"A highlight from {facts.title} at {clock(start)}.", DESCRIPTION_MAX_CHARS
-    )
-    return SelectionClip(
-        start=start,
-        end=end,
-        title=title,
-        youtube_title=truncate_words(title, YOUTUBE_TITLE_MAX_CHARS),
-        youtube_description=description,
-        hashtags=list(DEFAULT_HASHTAGS),
-        linkedin_post=truncate_words(
-            f"A moment from {facts.title} ({clock(start)}).", LINKEDIN_MAX_CHARS
-        ),
-        reason=f"Picked from signal peaks ({_signals_text(candidate)}).",
-        score=candidate.score,
-        from_llm=False,
-    )
 
 
 def prompt_candidates(
@@ -708,8 +662,9 @@ def build_selection(
     extended: bool,
     taken: Sequence[Window] = (),
 ) -> SelectionFile:
-    """Validate and repair the LLM's clips, then fill up to `count` from the candidates.
-    Nothing may overlap or come within the gap of a `taken` window (clips already made)."""
+    """Validate and repair the LLM's clips, at most `count` of them. Nothing may overlap or
+    come within the gap of a `taken` window (clips already made). Open slots stay open
+    (D-071): no clip is made from a candidate the LLM did not choose."""
     words = all_words(transcript)
     accepted: list[SelectionClip] = []
     # Most important first (D-035): the LLM's own score, then the order it listed them in.
@@ -727,15 +682,7 @@ def build_selection(
             logger.info("llm clip dropped: overlaps another clip (%.1f-%.1f)", clip.start, clip.end)
             continue
         accepted.append(clip)
-    from_llm = len(accepted)
-    for candidate in candidates:
-        if len(accepted) >= count:
-            break
-        clip = fallback_clip(candidate, facts, words)
-        if clip is not None and not conflicts(clip.start, clip.end, accepted, taken):
-            accepted.append(clip)
-    logger.info("selection clips=%s from_llm=%s fallback=%s", len(accepted), from_llm,
-                len(accepted) - from_llm)  # fmt: skip
+    logger.info("selection clips=%s answered=%s", len(accepted), len(answer.clips))
     return SelectionFile(clips=accepted)
 
 
@@ -871,8 +818,10 @@ def finish(
     taken: Sequence[Window] = (),
     strategy: GameStrategy | None = None,
 ) -> list[SelectionClip]:
-    """The final clips: reviewed when there is a reviewer, made coherent by the context
-    engine (D-050), then the title step for any clip still without LLM text."""
+    """The final clips: reviewed when there is a reviewer, gated by the quality bar
+    (D-071: reviewer-dropped drafts and clips scored under CLIP_QUALITY_MIN never reach the
+    engine), made coherent by the context engine (D-050), then the title step for any clip
+    still without LLM text. May return fewer than `count` clips, or none."""
     if not drafts:
         return []
     strategy = strategy or strategy_for(facts, evidence)
@@ -881,27 +830,55 @@ def finish(
         screen=evidence.screen, events=evidence.events, text=evidence.text,
     )  # fmt: skip
     if reviewer is None:
+        pool = [d.model_copy(update={"verdict": NO_REVIEW}) for d in drafts if passes(d)]
         moments = [
             Moment(key=i, start=c.start, end=c.end, llm_score=c.score, group=0 if c.from_llm else 1,
                    limits=_limits(c, CLIP_MIN_S), moment_type=c.moment_type,
                    setup_at=c.setup_at)
-            for i, c in enumerate(drafts)
+            for i, c in enumerate(pool)
         ]  # fmt: skip
-        pool = list(drafts)
     else:
         entries = review_pool(drafts, count, facts, transcript, client, reviewer, engine)
-        pool = [entry.clip for entry in entries]
+        entries = [e for e in entries if e.tier != DROPPED_TIER and passes(e.clip)]
+        pool = [
+            entry.clip.model_copy(update={"verdict": VERDICTS[entry.tier]}) for entry in entries
+        ]
         moments = [entry.moment(i) for i, entry in enumerate(entries)]
     chosen = engine.select(moments, count, taken, client, facts.title)
     clips = [_placed_clip(pool[item.moment.key], item) for item in chosen]
-    logger.info("context strategy=%s pool=%s kept=%s", strategy.name, len(pool), len(clips))
+    logger.info(
+        "context strategy=%s drafts=%s passed=%s kept=%s wanted=%s",
+        strategy.name, len(drafts), len(pool), len(clips), count,
+    )  # fmt: skip
     return write_titles(clips, facts, transcript, evidence, client)
+
+
+# What the review said about a clip (D-071, for the rating harness), by PoolEntry tier.
+NO_REVIEW = "no review"
+DROPPED_TIER = 3
+VERDICTS = {
+    -1: "review failed",
+    0: "kept by reviewer",
+    1: "not mentioned by reviewer",
+    2: "kept by reviewer (draft times)",
+    3: "dropped by reviewer",
+}
+
+
+def passes(clip: SelectionClip) -> bool:
+    """The quality bar (D-071): an LLM-chosen clip whose score is at least CLIP_QUALITY_MIN."""
+    if not clip.from_llm or clip.score < CLIP_QUALITY_MIN:
+        logger.info("quality bar dropped %.1f-%.1f (score %.2f, llm %s)", clip.start, clip.end,
+                    clip.score, clip.from_llm)  # fmt: skip
+        return False
+    return True
 
 
 def _placed_clip(clip: SelectionClip, placed: Placed) -> SelectionClip:
     length = total(placed.parts) if placed.parts else placed.end - placed.start
     return clip.model_copy(
         update={
+            "llm_score": clip.score,
             "start": placed.start,
             "end": placed.end,
             "score": placed.score,

@@ -200,8 +200,8 @@ def test_the_review_names_the_moment_by_id_and_the_backend_builds_the_clip() -> 
     assert any("core from the LLM's ids" in note for note in clip.quality)
 
 
-def test_reviewer_dropped_drafts_fill_the_open_slots() -> None:
-    """D-060: the user gets the count they asked for; kept drafts still come first."""
+def test_reviewer_dropped_drafts_never_fill_open_slots() -> None:
+    """D-071 (replaces D-060's fill): drafts the reviewer dropped are never used."""
     engine = clutch_engine()
     moments = [
         Moment(key=0, start=100.0, end=118.0, llm_score=0.6, limits=LIMITS, group=0),
@@ -209,4 +209,14 @@ def test_reviewer_dropped_drafts_fill_the_open_slots() -> None:
         Moment(key=2, start=400.0, end=420.0, llm_score=0.8, limits=LIMITS, group=2),
     ]
     assert [p.moment.key for p in engine.select(moments, 1)] == [0]
-    assert [p.moment.key for p in engine.select(moments, 3)] == [0, 1, 2]
+    assert [p.moment.key for p in engine.select(moments, 3)] == [0]
+
+
+def test_the_critic_may_drop_the_only_clip() -> None:
+    """D-071: a clip not worth sharing is dropped even when no clip would remain."""
+    engine = clutch_engine()
+    answer = CritiqueAnswer(clips=[CritiqueClip(id=0, valid=False, worth_sharing=False,
+                                                issues=["nothing happens"])])  # fmt: skip
+    moment = Moment(key=0, start=100.0, end=114.0, llm_score=0.9, limits=LIMITS,
+                    moment_type="clutch")  # fmt: skip
+    assert engine.select([moment], 1, client=CriticLlm(answer)) == []  # type: ignore[arg-type]

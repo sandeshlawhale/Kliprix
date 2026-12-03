@@ -284,8 +284,6 @@ SCREEN_DULL_LOW = 0.45
 SCREEN_DULL_HIGH = 0.65
 SCREEN_FLOOR = 0.15
 SCREEN_SMOOTH_S = 30
-# A fallback clip (no LLM) is never made from a window that is at least this dull.
-SCREEN_FALLBACK_MAX_DULL = 0.45
 SCREEN_MAX_THREADS = 2
 
 # On-screen text (D-045): RapidOCR on 3 frames (offsets from the peak or likely cause) of the
@@ -409,11 +407,9 @@ CLIP_TAIL_PAD_S = 0.25
 # Speech check (D-033), after transcription: words per second in each candidate window. Full
 # credit at SPEECH_FULL_WPS; a silent window keeps SPEECH_FLOOR of its score. Skipped when the
 # windows together have under SPEECH_VIDEO_MIN_WPS (music, gameplay without commentary).
-# Clips filled without the LLM need at least SPEECH_FALLBACK_MIN_WPS.
 SPEECH_FULL_WPS = 1.0
 SPEECH_FLOOR = 0.3
 SPEECH_VIDEO_MIN_WPS = 0.5
-SPEECH_FALLBACK_MIN_WPS = 0.3
 # Clip times must stay within the candidate region widened by this much after it, and by
 # CLIP_CONTEXT_BEFORE_S before it (D-044: room to start at the question or the setup);
 # the prompt shows the transcript over the same range.
@@ -484,8 +480,12 @@ CLIP_SCORE_WEIGHTS: dict[str, float] = {
     "entertainment": 0.30, "coherence": 0.20, "context": 0.15, "payoff": 0.15,
     "audio": 0.05, "visual": 0.05, "novelty": 0.05, "standalone": 0.05,
 }  # fmt: skip
-# Clips under this combined score are dropped unless fewer than one clip would remain.
+# Clips under this combined score are dropped, even when no clip would remain (D-071).
 CLIP_SCORE_MIN = 0.25
+# Quality bar (D-071): a clip is kept only when its LLM score (the reviewer's when the review
+# judged it, else round 1's) is at least this. The clip count is a maximum: fewer clips pass
+# rather than placeholders. Tune with `python -m app.cli.rate_clips`.
+CLIP_QUALITY_MIN = 0.7
 # Clip critic (D-050): one extra LLM call, only for clips the rules could not judge (payoff
 # unverified, dangling end), at most CRITIC_MAX_CLIPS clips per video.
 CRITIC_ENABLED = True
