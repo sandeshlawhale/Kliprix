@@ -49,7 +49,7 @@ export function StylePane() {
         </div>
       </SettingGroup>
       <SettingGroup title="Clips">
-        <SettingRow label="Clips per video">
+        <SettingRow label="Clips per video" hint="At most. Fewer when not enough moments are good.">
           <ToggleGroup
             type="single"
             variant="outline"

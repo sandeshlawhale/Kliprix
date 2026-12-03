@@ -18,7 +18,8 @@ import { invalidateBatch, useLlmSession } from "@/hooks/queries";
 import { errorMessage, moreClips, type Video } from "@/lib/api";
 
 const COUNTS = [1, 2, 3, 4, 5];
-const HINT = "Uses the saved download; new clips never repeat the ones you have.";
+const HINT =
+  "Up to this many: uses the saved download, never repeats your clips, and adds only clips that meet the quality bar.";
 
 /** "More clips" for a finished video whose download is still on disk (D-034), shown at the
  * right of the video's title (D-038). Hidden while the video works; disabled with the

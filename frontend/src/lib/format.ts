@@ -57,7 +57,7 @@ export function styleSummary(style: {
 }): string {
   return [
     `${STYLE_LABELS[style.caption_style]} captions`,
-    plural(style.clips_per_video, "clip"),
+    `up to ${plural(style.clips_per_video, "clip")}`,
   ].join(" · ");
 }
 

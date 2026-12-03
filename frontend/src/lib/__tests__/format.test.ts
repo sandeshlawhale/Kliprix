@@ -39,7 +39,7 @@ describe("format helpers", () => {
         caption_style: "pop",
         clips_per_video: 5,
       }),
-    ).toBe("Pop captions · 5 clips");
+    ).toBe("Pop captions · up to 5 clips");
   });
 });
 
