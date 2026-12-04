@@ -4,12 +4,13 @@ from pathlib import Path
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from sqlalchemy import inspect, text
+from sqlalchemy import inspect, select, text
 from sqlalchemy.exc import IntegrityError
 
 from app.db.engine import make_engine, make_session_factory
 from app.db.migrate import upgrade_to_head
-from app.db.models import Base, BatchRow, VideoRow
+from app.db.models import Base, BatchRow, JobRow, VideoRow
+from app.db.repositories import batches as repo
 from app.db.repositories import settings as settings_repo
 
 EXPECTED_TABLES = {
@@ -101,3 +102,54 @@ def test_settings_repository_round_trip(db_url: str) -> None:
             "theme": "light",
             "style_defaults": {"blur": 10},
         }
+
+
+def test_a_videos_clips_render_before_the_next_video_starts(db_url: str) -> None:
+    """D-072: a resumed (user-priority) pipeline of video 2 waits for video 1's renders;
+    a clip the user asked for (preview) still goes first."""
+    upgrade_to_head(db_url)
+    factory = make_session_factory(make_engine(db_url))
+    with factory() as session:
+        batch = repo.create_batch(
+            session, ["https://youtu.be/aaaaaaaaaaa", "https://youtu.be/bbbbbbbbbbb"], {}, None
+        )
+        first, second = repo.videos_of(session, batch.id)
+        for job in session.scalars(select(JobRow)):
+            job.status = "done"
+        repo.add_job(session, "video_pipeline", second.id, repo.PRIORITY_USER)
+        clips = [
+            repo.add_clip(
+                session,
+                video_id=first.id,
+                batch_id=batch.id,
+                idx=i,
+                status="queued",
+                progress=0.0,
+                start_s=10.0 * i,
+                end_s=10.0 * i + 30,
+                caption_style="pop",
+                caption_language="en",
+                crop_mode="auto",
+                blur=30,
+                words_json="[]",
+                edited=0,
+                montage=0,
+                hashtags_json="[]",
+            )
+            for i in range(2)
+        ]
+        for clip in clips:
+            repo.add_job(session, "clip_render", clip.id, repo.PRIORITY_BACKGROUND)
+        session.flush()
+        order = []
+        while (picked := repo.next_job(session)) is not None:
+            order.append(picked.ref_id)
+            picked.status = "done"
+            session.flush()
+        assert order == [clips[0].id, clips[1].id, second.id]
+        repo.add_job(session, "video_pipeline", second.id, repo.PRIORITY_USER)
+        repo.add_job(session, "clip_render", clips[0].id, repo.PRIORITY_BACKGROUND)
+        repo.add_job(session, "clip_preview", clips[1].id, repo.PRIORITY_USER)
+        session.flush()
+        assert (preview := repo.next_job(session)) is not None
+        assert preview.kind == "clip_preview"

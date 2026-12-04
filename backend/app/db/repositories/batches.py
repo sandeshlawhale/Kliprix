@@ -269,7 +269,10 @@ def generation_started_at(
 
 
 def _sort_key(session: Session, job: JobRow) -> tuple[Any, ...]:
-    """Queue order (docs/08): priority, batch creation, video position, clip index."""
+    """Queue order (docs/08, D-072): clip jobs the user asked for (preview, export, retry),
+    then every other clip job, then video jobs, so a video's clips are rendered before the
+    next video starts, even one the user resumed; inside each tier priority, batch creation,
+    video position, clip index."""
     if job.kind in VIDEO_JOB_KINDS:
         video = session.get(VideoRow, job.ref_id)
         clip_idx = -1
@@ -278,7 +281,9 @@ def _sort_key(session: Session, job: JobRow) -> tuple[Any, ...]:
         video = session.get(VideoRow, clip.video_id) if clip is not None else None
         clip_idx = clip.idx if clip is not None else 0
     batch = session.get(BatchRow, video.batch_id) if video is not None else None
+    tier = 2 if job.kind in VIDEO_JOB_KINDS else 0 if job.priority >= PRIORITY_USER else 1
     return (
+        tier,
         -job.priority,
         batch.created_at if batch is not None else job.created_at,
         video.position if video is not None else 0,

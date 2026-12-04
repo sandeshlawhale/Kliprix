@@ -61,7 +61,7 @@ Deleting a batch cascades to videos, clips, jobs; files are removed when `delete
 - Video: `queued → running(stage…) → done | failed`. A video is `done` when its clips exist; clips render afterwards as their own jobs.
 - Clip: `queued → running(cut→face_crop→captions→render) → done | failed`. Editing a done clip sets `edited=1`; preview/export create new jobs.
 - Batch status is derived: all videos done and ≥1 clip done → `done`; some failed → `partial`; all failed → `failed`.
-- Queue order: batch creation order, then video position, then clip index. Edit/preview jobs have higher priority than the remaining background clips so the user is not left waiting.
+- Queue order: batch creation order, then video position, then clip index. Edit/preview jobs have higher priority than the remaining background clips so the user is not left waiting. **D-072:** all clip jobs go before any video job (even a resumed one), so a video's clips are rendered before the next video starts.
 
 ## File formats (JSON, UTF-8, versioned with `"version": 1`)
 `signals/<name>.json`: `{ "version":1, "hz":1, "values":[...] }`
