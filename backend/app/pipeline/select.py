@@ -48,6 +48,7 @@ from app.config import (
     REVIEW_MIN_S,
     REVIEW_STEP_S,
     REVIEW_WORKERS,
+    REVIEW_ZONE_S,
     SELECT_SPARES,
     SENTENCE_SNAP_S,
     SPEECH_FLOOR,
@@ -709,6 +710,7 @@ def run_select(
     client: LlmClient,
     evidence: Evidence | None = None,
     reviewer: Reviewer | None = None,
+    widen: Widen | None = None,
 ) -> SelectionFile:
     """Write `selection.json` (skipped when a valid copy exists). With a `reviewer` (D-046)
     round 1 drafts more clips and round 2 keeps, fixes or drops them after a close look.
@@ -735,7 +737,17 @@ def run_select(
         answer, candidates, facts, transcript, pool_size(drafts, reviewer), extended
     ).clips
     selection = SelectionFile(
-        clips=finish(drafted, count, facts, transcript, seen, client, reviewer, strategy=strategy)
+        clips=finish(
+            drafted,
+            count,
+            facts,
+            transcript,
+            seen,
+            client,
+            reviewer,
+            strategy=strategy,
+            widen=widen,
+        )
     )
     write_json_atomic(video_dir / SELECTION_FILE_NAME, selection)
     return selection
@@ -752,6 +764,7 @@ def select_more(
     client: LlmClient,
     evidence: Evidence | None = None,
     reviewer: Reviewer | None = None,
+    widen: Widen | None = None,
 ) -> list[SelectionClip]:
     """More clips for a video that has some (D-034): the same selection as `run_select`, but
     the prompt lists the clips already made, no new clip may overlap or come within the gap
@@ -778,13 +791,16 @@ def select_more(
         answer, candidates, facts, transcript, pool_size(drafts, reviewer), extended, taken
     ).clips
     return finish(drafted, count, facts, transcript, seen, client, reviewer, taken,
-                  strategy=strategy)  # fmt: skip
+                  strategy=strategy, widen=widen)  # fmt: skip
 
 
 # ---------- round 2: the review (D-046) ----------
 
 # (draft id, start, end) -> the close analysis of that draft.
 Reviewer = Callable[[int, float, float], ClipAnalysis]
+# Transcribes the parts of these (start, end) ranges not transcribed yet and returns the
+# whole transcript (D-074); the reviewer must read the same words afterwards.
+Widen = Callable[[list[tuple[float, float]]], TranscriptFile | None]
 
 
 def draft_count(count: int, reviewer: Reviewer | None) -> int:
@@ -829,6 +845,7 @@ def finish(
     reviewer: Reviewer | None,
     taken: Sequence[Window] = (),
     strategy: GameStrategy | None = None,
+    widen: Widen | None = None,
 ) -> list[SelectionClip]:
     """The final clips: reviewed when there is a reviewer, gated by the quality bar
     (D-071: reviewer-dropped drafts and clips scored under CLIP_QUALITY_MIN never reach the
@@ -837,6 +854,14 @@ def finish(
     if not drafts:
         return []
     strategy = strategy or strategy_for(facts, evidence)
+    if reviewer is not None and widen is not None:
+        # D-074: the review and the engine see what is said around each draft, not only in
+        # the candidate spans (the cause of a chase came before the transcribed part).
+        zones = [
+            (max(0.0, d.start - REVIEW_ZONE_S), min(facts.duration_s, d.end + REVIEW_ZONE_S))
+            for d in drafts
+        ]
+        transcript = widen(zones) or transcript
     engine = ContextEngine(
         strategy, all_words(transcript), facts.duration_s,
         screen=evidence.screen, events=evidence.events, text=evidence.text,
@@ -1047,9 +1072,12 @@ def review_pool(
         entries.append(PoolEntry(clip.model_copy(update={"moment_type": kind or clip.moment_type}),
                                  analysis, 0, verdict, verdict.id))  # fmt: skip
     rejected = {verdict.id for verdict in answer.clips if not verdict.keep}
+    # A kept draft that already has its reviewed clip is not added again with its raw times
+    # (D-074: when the critic dropped the reviewed clip, the raw draft came back in its place).
+    placed = {entry.draft for entry in entries}
     for tier, indexes in (
         (1, [i for i in range(len(drafts)) if i not in handled]),
-        (2, [i for i in range(len(drafts)) if i in handled and i not in rejected]),
+        (2, [i for i in range(len(drafts)) if i in handled and i not in rejected | placed]),
         (3, [i for i in range(len(drafts)) if i in rejected]),
     ):
         for index in indexes:

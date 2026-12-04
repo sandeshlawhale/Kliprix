@@ -36,6 +36,7 @@ from app.pipeline.select import (
     cut_at_scene_end,
     draft_count,
     review_clips,
+    review_pool,
     run_select,
 )
 from app.pipeline.sound import SoundEvents
@@ -116,10 +117,11 @@ def test_analyse_uses_the_readers() -> None:
         frame=lambda t: b"jpeg" if t < 100 else None,
     )
     analysis = analyse(3, 50.0, 70.0, 95.0, events=None, words=[], readers=readers)
-    assert seen["zone"] == (30.0, 60.0)
+    # REVIEW_ZONE_S (45 s, D-074) on both sides, clamped to the 95 s video.
+    assert seen["zone"] == (5.0, 90.0)
     assert [label for label, _ in analysis.frames] == ["start", "1/3", "2/3", "end", "after end"]
     assert analysis.scene_ends[0][1] == '"VICTORY" on screen'
-    assert analysis.actions == [30.0]
+    assert analysis.actions == [5.0]  # the first OCR frame, at the zone start
 
 
 def test_images_follow_the_text_as_data_urls() -> None:
@@ -323,3 +325,46 @@ def test_auto_fix_keeps_25_s_of_talk_before_late_action() -> None:
     )  # fmt: skip
     fixed = auto_fixed(draft(351.0).model_copy(update={"end": 411.0}), analysis)
     assert (fixed.start, fixed.end) == (386.0, 411.0)
+
+
+def test_a_reviewed_draft_is_not_added_again_with_its_raw_times() -> None:
+    """D-074: the critic dropped the reviewed clip and the raw draft came back instead."""
+    verdicts = [ReviewClip(id=0, start=105.0, end=128.0, title="Reviewed", score=0.9)]
+    entries = review_pool([draft(100)], 1, FACTS, None, ReviewLlm(verdicts), reviewer)  # type: ignore[arg-type]
+    assert [(entry.tier, entry.clip.title) for entry in entries] == [(0, "Reviewed")]
+
+
+def test_the_transcript_is_widened_around_the_drafts_before_the_review(tmp_path: Path) -> None:
+    """D-074: the review sees what is said REVIEW_ZONE_S around each draft."""
+    words = [Word(text=f"w{i}", start=float(i), end=float(i) + 0.8) for i in range(1500)]
+    transcript = TranscriptFile(
+        language="en", spans=[(0.0, 1500.0)],
+        segments=[Segment(start=0.0, end=1500.0, text="words", words=words)],
+    )  # fmt: skip
+    candidates = [
+        Candidate(peak_t=125.0, start=100.0, end=160.0, score=0.5, signals=SignalScores(audio=0.5))
+    ]
+    asked: list[list[tuple[float, float]]] = []
+
+    def widen(zones: list[tuple[float, float]]) -> TranscriptFile:
+        asked.append(zones)
+        return transcript
+
+    class Llm:
+        def complete_json(
+            self, system: str, user: str, schema: object, *_a: Any, **_k: Any
+        ) -> object:
+            if schema is SelectionAnswer:
+                return SelectionAnswer(clips=[draft_answer(0, 0.9)])
+            if schema is ReviewAnswer:
+                return ReviewAnswer(clips=[])
+            return TitleAnswer(clips=[])
+
+    result = run_select(
+        tmp_path, FACTS, candidates, transcript, count=1, extended=False,
+        client=Llm(), reviewer=reviewer, widen=widen,  # type: ignore[arg-type]
+    )  # fmt: skip
+    [[(low, high)]] = asked
+    clip_start, clip_end = 105.0, 145.0
+    assert low <= clip_start - 40 and high >= clip_end + 40
+    assert len(result.clips) == 1

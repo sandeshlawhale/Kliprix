@@ -304,7 +304,9 @@ OCR_TEXTS_MAX = 12
 # fixes or drops each draft and picks the best.
 REVIEW_DRAFT_FACTOR = 2
 REVIEW_DRAFT_MAX = 10
-REVIEW_ZONE_S = 20.0
+# D-074: 45 s (was 20): the cause of a chase or the result of a challenge was outside a 20 s
+# zone. The transcript is widened to the zone before the review (only missing parts).
+REVIEW_ZONE_S = 45.0
 REVIEW_STEP_S = 2
 REVIEW_OCR_STEP_S = 4
 REVIEW_OCR_MAX = 24

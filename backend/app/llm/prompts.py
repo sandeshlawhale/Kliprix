@@ -16,7 +16,7 @@ from app.config import LLM_LINE_MAX_CHARS, LLM_PROMPT_MAX_CHARS
 
 SELECT_PROMPT_VERSION = 7
 TITLE_PROMPT_VERSION = 1
-REVIEW_PROMPT_VERSION = 4
+REVIEW_PROMPT_VERSION = 5
 CRITIC_PROMPT_VERSION = 1
 TRANSLITERATE_PROMPT_VERSION = 1
 
@@ -115,6 +115,8 @@ found while searching randomly", "The final build looks unreal", "This strip clu
 absurd", "He did not see that coming", "The honest answer nobody gives". Stay honest: do not \
 promise an ace, a win or a kill that the evidence does not show."""
 
+# D-074 (v5): rule 1 names the cause and the result the viewer must see, and drops a draft
+# whose timeline shows neither.
 # D-050 (v4): context ids (U utterances, E events) under each timeline; the LLM names the
 # setup, core, payoff and reaction by id and the backend resolves the edges.
 # Round 2 (D-046): the drafts come back with a close look at each one and around it, and the
@@ -130,7 +132,11 @@ frames of the clips, in the order listed for each clip.
 For every draft decide:
 1. Does the clip contain its moment? The action and its payoff (the kill, the win, the \
 punchline, the answer) must be inside the clip, with a few seconds of setup before it and a \
-short reaction after it. If the payoff is just outside, move the start or end to include it.
+short reaction after it. If the payoff is just outside, move the start or end to include it. \
+The viewer must see what started the moment (the crime or crash before a chase, the call \
+before a play) and how a challenge, bet or game that is talked about turns out. When the \
+timeline does not show the cause or the result at all, drop the draft: a clip that stops \
+before its result is not worth posting.
 2. Does it start well? No long stretch of nothing at the start: start a few seconds before \
 the action or the question, never more than about 8 seconds of walking or waiting.
 3. Does it stay in one round or scene? Never let a clip run past a "SCENE ENDS" line into \

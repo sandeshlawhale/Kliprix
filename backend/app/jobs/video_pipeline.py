@@ -13,7 +13,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, TypeVar
+from typing import Any, TypedDict, TypeVar
 
 import numpy as np
 from sqlalchemy.orm import Session
@@ -49,6 +49,7 @@ from app.pipeline.select import (
     Reviewer,
     SelectionClip,
     VideoFacts,
+    Widen,
     all_words,
     fallback_title,
     run_select,
@@ -71,6 +72,7 @@ from app.pipeline.transcribe import (
     SpeechRunner,
     TranscriptFile,
     Word,
+    candidate_spans,
     plan_spans,
     run_transcribe,
 )
@@ -124,6 +126,11 @@ SOURCE_GONE_MESSAGE = (
 _T = TypeVar("_T")
 
 
+class ReviewTools(TypedDict):
+    reviewer: Reviewer | None
+    widen: Widen | None
+
+
 def quality_note(made: int, asked: int) -> str:
     """The video's note when fewer clips than asked met the quality bar (D-071)."""
     if made == 0:
@@ -171,6 +178,8 @@ class VideoPipeline:
         self.video_id = video_id
         self.cancel = cancel
         self._last_progress = -1.0
+        # D-074: transcribing more during the review must not move the bar back.
+        self._hold_progress = False
         self._download_percent = -1
         self._engine_label: str | None = None
 
@@ -202,6 +211,8 @@ class VideoPipeline:
     def _fraction_between(self, after: str | None, until: str, fraction: float) -> None:
         """Progress `fraction` of the way from the end of stage `after` (None: 0) to the end
         of stage `until`."""
+        if self._hold_progress:
+            return
         start = PROGRESS_AT[after] if after is not None else 0.0
         value = round(start + (PROGRESS_AT[until] - start) * max(0.0, min(1.0, fraction)), 4)
         # Frame-level callbacks are frequent; write (and publish) only visible changes.
@@ -281,7 +292,7 @@ class VideoPipeline:
                 analysis.screen, analysis.events, chat.items if chat else (),
                 self._screen_text(candidates.items, duration),
             ),
-            reviewer=self._reviewer(duration, analysis.events, transcript),
+            **self._review_tools(duration, analysis.events, transcript, settings, language, memory),
         )  # fmt: skip
 
         self._stage("clips")
@@ -361,7 +372,9 @@ class VideoPipeline:
                     analysis.screen, analysis.events, replay.items if replay else (),
                     self._screen_text(candidates, duration),
                 ),
-                reviewer=self._reviewer(duration, analysis.events, transcript),
+                **self._review_tools(
+                    duration, analysis.events, transcript, settings, language, memory
+                ),
             )  # fmt: skip
             words = all_words(transcript)
         self._stage("clips")
@@ -597,11 +610,19 @@ class VideoPipeline:
                 self._add_note(SCREEN_TEXT_FAILED_NOTE)
                 return None
 
-    def _reviewer(
-        self, duration: float, events: SoundEvents | None, transcript: TranscriptFile | None
-    ) -> Reviewer | None:
-        """The close analysis of each draft for round 2 (D-046). Each reader inside it is
-        optional; when none can start, there is no second round (logged)."""
+    def _review_tools(
+        self,
+        duration: float,
+        events: SoundEvents | None,
+        transcript: TranscriptFile | None,
+        settings: Settings,
+        language: str,
+        memory: MemoryInfo,
+    ) -> ReviewTools:
+        """The close analysis of each draft for round 2 (D-046) and the transcript widening
+        that runs before it (D-074): what is said up to REVIEW_ZONE_S around each draft is
+        transcribed (only the missing parts) and the analysis reads the widened words. Each
+        reader is optional; when none can start, there is no second round (logged)."""
         try:
             readers = video_readers(
                 self.ctx.video_dir(self.video_id), self.ctx.data_dir / "models",
@@ -609,16 +630,33 @@ class VideoPipeline:
             )  # fmt: skip
         except AppError as exc:
             logger.warning("review off video=%s: %s", self.video_id, exc.code)
-            return None
-        words = all_words(transcript)
+            return {"reviewer": None, "widen": None}
+        state = {"words": all_words(transcript)}
 
         def review(clip_id: int, start: float, end: float) -> ClipAnalysis:
             with stage_timer("review_clip", video=self.video_id):
                 return analyse(
-                    clip_id, start, end, duration, events=events, words=words, readers=readers
-                )
+                    clip_id, start, end, duration, events=events, words=state["words"],
+                    readers=readers,
+                )  # fmt: skip
 
-        return review
+        def widen(zones: list[tuple[float, float]]) -> TranscriptFile | None:
+            spans = candidate_spans(zones, duration, 0.0)
+            self._hold_progress = True
+            try:
+                with stage_timer("transcribe_review_zones", video=self.video_id):
+                    widened = self._transcribe(settings, language, spans, memory, extend=True)
+            except AppError as exc:
+                # The review still runs on the words already transcribed.
+                logger.warning("review zones not transcribed video=%s: %s", self.video_id,
+                               exc.code)  # fmt: skip
+                return None
+            finally:
+                self._hold_progress = False
+            state["words"] = all_words(widened)
+            return widened
+
+        return {"reviewer": review, "widen": widen}
 
     def _add_note(self, text: str) -> None:
         with self.ctx.session_factory() as session:
