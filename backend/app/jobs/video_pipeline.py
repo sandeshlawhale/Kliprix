@@ -75,6 +75,7 @@ from app.pipeline.transcribe import (
     candidate_spans,
     plan_spans,
     run_transcribe,
+    uncovered,
 )
 from app.sources.base import ChatMessage
 from app.sources.registry import resolve
@@ -178,7 +179,8 @@ class VideoPipeline:
         self.video_id = video_id
         self.cancel = cancel
         self._last_progress = -1.0
-        # D-074: transcribing more during the review must not move the bar back.
+        # D-074: transcribing more during the review must not move the bar back, clear the
+        # note or rename the Transcribe step's engine.
         self._hold_progress = False
         self._download_percent = -1
         self._engine_label: str | None = None
@@ -191,6 +193,8 @@ class VideoPipeline:
             if video is None:
                 raise AppError(ErrorCode.NOT_FOUND, "The video was deleted.")
             for key, value in fields.items():
+                if self._hold_progress and key in ("progress", "note", "transcribe_engine"):
+                    continue
                 setattr(video, key, value)
             session.commit()
             self.ctx.publish(
@@ -641,11 +645,21 @@ class VideoPipeline:
                 )  # fmt: skip
 
         def widen(zones: list[tuple[float, float]]) -> TranscriptFile | None:
-            spans = candidate_spans(zones, duration, 0.0)
+            covered = transcript.spans if transcript is not None else []
+            spans = uncovered(candidate_spans(zones, duration, 0.0), covered)
+            if not spans:
+                return None
+            caption: CaptionLanguage = "hinglish" if language == "hinglish" else "en"
             self._hold_progress = True
             try:
                 with stage_timer("transcribe_review_zones", video=self.video_id):
-                    widened = self._transcribe(settings, language, spans, memory, extend=True)
+                    if transcript is not None and transcript.engine == "whisper":
+                        # The engine this video already used (e.g. after a Parakeet failure).
+                        widened = self._transcribe_whisper(
+                            settings, caption, spans, "review zones", extend=True
+                        )
+                    else:
+                        widened = self._transcribe(settings, language, spans, memory, extend=True)
             except AppError as exc:
                 # The review still runs on the words already transcribed.
                 logger.warning("review zones not transcribed video=%s: %s", self.video_id,
