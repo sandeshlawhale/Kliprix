@@ -27,6 +27,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.config import (
+    AUTO_CLIP_MIN_S,
     CLIP_CONTEXT_BEFORE_S,
     CLIP_EXTENDED_MAX_S,
     CLIP_LEAD_PAD_S,
@@ -383,6 +384,7 @@ def repair_clip(
     """A valid clip from the LLM's answer, or None when its times cannot be repaired."""
     start, end = raw.start, raw.end
     candidate_id = raw.candidate_id
+    candidate = None
     if candidate_id is not None and 0 <= candidate_id < len(candidates):
         candidate = candidates[candidate_id]
         low = max(0.0, candidate.start - CLIP_CONTEXT_BEFORE_S)
@@ -391,6 +393,15 @@ def repair_clip(
     allow_long = extended and raw.needs_extended
     max_len = CLIP_EXTENDED_MAX_S if allow_long else CLIP_STANDARD_MAX_S
     window = fit_window(start, end, facts.duration_s, max_len, words)
+    if window is None and candidate is not None:
+        # The LLM named the moment but its times miss it (a real answer gave 16645 s in a
+        # 10454 s video): use the candidate's window; the review and the context engine
+        # then place the clip inside it (D-073).
+        logger.info(
+            "llm clip times %.1f-%.1f miss candidate %s (%.1f-%.1f): using its window",
+            raw.start, raw.end, candidate_id, candidate.start, candidate.end,
+        )  # fmt: skip
+        window = fit_window(candidate.start, candidate.end, facts.duration_s, max_len, words)
     if window is None:
         return None
     start, end = with_context(window[0], window[1], max_len, words)
@@ -675,8 +686,9 @@ def build_selection(
         clip = repair_clip(raw, candidates, facts, words, extended)
         if clip is None:
             logger.info(
-                "llm clip dropped: times cannot be repaired (%.1f-%.1f)", raw.start, raw.end
-            )
+                "llm clip dropped: times cannot be repaired (%.1f-%.1f, candidate %s)",
+                raw.start, raw.end, raw.candidate_id,
+            )  # fmt: skip
             continue
         if conflicts(clip.start, clip.end, accepted, taken):
             logger.info("llm clip dropped: overlaps another clip (%.1f-%.1f)", clip.start, clip.end)
@@ -833,7 +845,7 @@ def finish(
         pool = [d.model_copy(update={"verdict": NO_REVIEW}) for d in drafts if passes(d)]
         moments = [
             Moment(key=i, start=c.start, end=c.end, llm_score=c.score, group=0 if c.from_llm else 1,
-                   limits=_limits(c, CLIP_MIN_S), moment_type=c.moment_type,
+                   limits=_limits(c, AUTO_CLIP_MIN_S), moment_type=c.moment_type,
                    setup_at=c.setup_at)
             for i, c in enumerate(pool)
         ]  # fmt: skip
@@ -913,7 +925,7 @@ class PoolEntry:
             kind = verdict.moment_type or verdict.category or kind
         return Moment(
             key=key, start=self.clip.start, end=self.clip.end, llm_score=self.clip.score,
-            limits=_limits(self.clip, REVIEW_MIN_S), moment_type=kind, refs=refs,
+            limits=_limits(self.clip, AUTO_CLIP_MIN_S), moment_type=kind, refs=refs,
             group={-1: 0, 0: 0, 1: 1, 2: 1}.get(self.tier, 2), analysis=self.analysis,
             setup_at=self.clip.setup_at,
         )  # fmt: skip

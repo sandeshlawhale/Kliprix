@@ -3,7 +3,7 @@ selection.json."""
 
 from pathlib import Path
 
-from app.config import CLIP_QUALITY_MIN, SPEECH_FLOOR
+from app.config import AUTO_CLIP_MIN_S, CLIP_QUALITY_MIN, SPEECH_FLOOR
 from app.core.errors import AppError, ErrorCode
 from app.llm.schemas import LlmClip, SelectionAnswer, TitleAnswer, TitleText
 from app.pipeline.candidates import Candidate, SignalScores
@@ -137,13 +137,25 @@ def test_overlapping_and_close_clips_are_dropped_and_not_filled() -> None:
         clips=[
             llm(start=100.0, end=150.0, score=0.9),
             llm(start=140.0, end=190.0, score=0.8),  # overlaps
-            llm(candidate_id=1, start=170.0, end=210.0, score=0.7),  # gap < 30 s
+            llm(candidate_id=None, start=170.0, end=210.0, score=0.7),  # gap < 30 s
         ]
     )
     result = build_selection(answer, CANDIDATES, FACTS, None, 3, extended=False)
     # D-071: open slots stay open; no clip is made from a candidate the LLM did not choose.
     assert len(result.clips) == 1
     assert result.clips[0].from_llm
+
+
+def test_times_that_miss_the_named_candidate_use_its_window() -> None:
+    """D-073: a real answer gave 16645 s in a 10454 s video for a candidate it named."""
+    answer = SelectionAnswer(
+        clips=[
+            llm(candidate_id=1, start=16645.0, end=16715.0),
+            llm(candidate_id=None, start=16645.0, end=16715.0),  # nothing to fall back on
+        ]
+    )
+    result = build_selection(answer, CANDIDATES, FACTS, None, 3, extended=False)
+    assert [(clip.start, clip.end) for clip in result.clips] == [(300.0, 360.0)]
 
 
 def test_no_clips_when_llm_returns_nothing() -> None:
@@ -413,3 +425,10 @@ def test_llm_clips_may_start_up_to_90_s_before_the_region() -> None:
     clip = repair_clip(raw, CANDIDATES, FACTS, all_words(transcript()), False)
     assert clip is not None
     assert clip.start < 300.0 - 30.0
+
+
+def test_chosen_clips_are_at_least_the_auto_minimum() -> None:
+    """D-073: a reviewed Valorant kill came out at 12 s; clips the app makes are >= 20 s."""
+    fake = FakeClient(SelectionAnswer(clips=[llm(start=110.0, end=122.0)]))
+    [clip] = run_select_clips(fake, count=1)
+    assert clip.end - clip.start >= AUTO_CLIP_MIN_S - 0.01

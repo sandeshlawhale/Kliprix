@@ -393,6 +393,10 @@ LLM_PROMPT_MAX_CHARS = 60000
 # the LLM flags needs_extended. No user setting.
 CLIP_MIN_S = 15.0
 CLIP_TARGET_MIN_S = 15.0
+# The shortest clip the app makes by itself (D-073): the context engine grows every chosen
+# clip to this by whole sentences (a reviewed Valorant kill came out at 12 s). Clips the
+# user trims or picks by hand keep CLIP_MIN_S.
+AUTO_CLIP_MIN_S = 20.0
 CLIP_STANDARD_MAX_S = 60.0
 CLIP_EXTENDED_MAX_S = 90.0
 CLIP_MIN_GAP_S = 30.0
