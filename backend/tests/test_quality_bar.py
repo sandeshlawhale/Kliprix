@@ -2,7 +2,14 @@
 
 from pathlib import Path
 
-from app.cli.rate_clips import Rating, Ratings, load_ratings, report_lines, save_ratings
+from app.cli.rate_clips import (
+    Rating,
+    Ratings,
+    load_ratings,
+    parse_answer,
+    report_lines,
+    save_ratings,
+)
 from app.jobs.video_pipeline import more_found_note, quality_note
 from app.pipeline.clip_picks import CLIP_PICKS_FILE_NAME, ClipPick, load_picks, record_picks
 
@@ -54,3 +61,18 @@ def test_report_gives_ratio_per_video_and_score_vs_rating() -> None:
     assert "  0.80: keeps 2 (2 good, 0 bad, 100% good), loses 0 good" in lines
     assert "  0.85: keeps 1 (1 good, 0 bad, 100% good), loses 1 good" in lines
     assert report_lines([])[0].startswith("No ratings yet")
+
+
+def test_typed_answers_keep_the_reason() -> None:
+    assert parse_answer("bad context") == ("bad", "context")
+    assert parse_answer("good ") == ("good", "")
+    assert parse_answer("g") == ("good", "")
+    assert parse_answer("nothing happens") == ("bad", "nothing happens")
+    assert parse_answer("  ") is None and parse_answer("s") is None
+    assert parse_answer("q") == "quit"
+
+
+def test_report_lists_why_clips_were_bad() -> None:
+    bad = rating("a", "bad", 0.8).model_copy(update={"note": "context"})
+    lines = report_lines([bad, bad, rating("a", "good", 0.9)])
+    assert "  2x context" in lines

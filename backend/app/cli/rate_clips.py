@@ -112,8 +112,16 @@ def report_lines(ratings: Sequence[Rating]) -> list[str]:
     for items in videos.values():
         good = sum(r.rating == "good" for r in items)
         lines.append(f"  {good}/{len(items)} good  {items[0].video_title[:60]}")
+    reasons: dict[str, int] = {}
+    for rating in ratings:
+        if rating.rating == "bad" and rating.note:
+            key = rating.note.strip().lower()
+            reasons[key] = reasons.get(key, 0) + 1
     good_total = sum(r.rating == "good" for r in ratings)
     lines.append(f"Overall: {good_total}/{len(ratings)} good ({good_total / len(ratings):.0%})")
+    if reasons:
+        lines.append("Why clips were bad:")
+        lines += [f"  {n}x {why}" for why, n in sorted(reasons.items(), key=lambda p: -p[1])]
     scored = [r for r in ratings if r.llm_score is not None]
     if not scored:
         lines.append("No rated clip has an LLM score (clips made before D-071).")
@@ -205,19 +213,44 @@ def _ask(infos: Sequence[ClipInfo], ratings: Ratings, config: AppConfig) -> int:
     if not todo:
         print("Every clip of this batch is rated.")
         return 0
-    print("For each clip: g = good, b = bad, s = skip, q = quit. Open the clip in the app first.")
+    print(
+        "For each clip type: good [why], bad [why] (e.g. 'bad context', or just the reason, "
+        "e.g. 'nothing happens'), s = skip, q = quit. Open the clip in the app first."
+    )
     for info in todo:
         for line in describe(info, ratings):
             print(line)
         if info.clip.export_path:
             print(f"     file: {config.data_dir / info.clip.export_path}")
-        answer = input("     good or bad? ").strip().lower()[:1]
-        if answer == "q":
+        answer = parse_answer(input("     good or bad? "))
+        if answer == "quit":
             break
-        if answer in ("g", "b"):
-            ratings.clips[info.clip.id] = make_rating(info, "good" if answer == "g" else "bad")
-            save_ratings(config.data_dir, ratings)
+        if answer is None:
+            print("     skipped")
+            continue
+        verdict, note = answer
+        ratings.clips[info.clip.id] = make_rating(info, verdict, note)
+        save_ratings(config.data_dir, ratings)
+        print(f"     saved: {verdict}" + (f" ({note})" if note else ""))
     return 0
+
+
+def parse_answer(text: str) -> tuple[Verdict, str] | Literal["quit"] | None:
+    """What the owner typed: "good"/"g" or "bad"/"b", optionally followed by why; any other
+    text is a reason, so the clip is bad ("nothing happens"); "s"/"skip" or nothing skips,
+    "q"/"quit" stops. None = skip."""
+    clean = " ".join(text.split())
+    first, _, rest = clean.partition(" ")
+    word = first.lower().rstrip(":,.-")
+    if word in ("", "s", "skip"):
+        return None
+    if word in ("q", "quit"):
+        return "quit"
+    if word in ("g", "good"):
+        return "good", rest
+    if word in ("b", "bad"):
+        return "bad", rest
+    return "bad", clean
 
 
 def main(argv: list[str] | None = None) -> int:

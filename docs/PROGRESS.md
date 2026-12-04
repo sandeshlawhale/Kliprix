@@ -29,6 +29,7 @@ Older: nothing in progress. **Next step: the owner runs the checks below.** Star
 
 ## Minimum length and wrong-time rescue (D-073, 2026-12-04), on `dev`
 - `AUTO_CLIP_MIN_S` = 20 s (`backend/app/config.py`) for every clip the context engine places (`select.finish`, `PoolEntry.moment`); `repair_clip` falls back to the named candidate's window when the LLM's times miss it. New tests in `test_select.py` (`test_times_that_miss_the_named_candidate_use_its_window`, `test_chosen_clips_are_at_least_the_auto_minimum`). Checks: ruff/format/mypy clean; full pytest 461 passed. Not checked on a real run.
+- **Owner ratings after D-073 (More clips, 2026-12-04):** 4 new clips (30, 60, 31, 40 s; no 12 s clip any more), 1 good ("I Can Solo B Site", Valorant, LLM 0.85), 3 bad: 2x "context" (GTA "I Am Stuck" 0.88, "The Apple Shot Challenge" 0.72, payoff_unverified), 1x "nothing happens" (Valorant "Please Don't Kill Me" 0.75). Total so far 1/6 good; good 0.85 vs bad 0.82 mean LLM score, so the bar still cannot separate them. `rate_clips` now keeps the typed reason ("bad context", or just "nothing happens" = bad) and the report counts reasons; the agent re-entered the owner's 4 answers with their reasons.
 - **Owner check:** restart the backend, then More clips (or a new batch) on the two rated videos; clips are >= 20 s and fewer LLM clips are lost to "times cannot be repaired" in `data/logs/app.log`. Rate again with `rate_clips rate`.
 
 ## Queue order fix (D-072, 2026-12-04), on `dev`
