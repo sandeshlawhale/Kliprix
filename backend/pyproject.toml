@@ -32,4 +32,5 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+# --capture=sys, not the default fd capture: see the note in tests/conftest.py (AA-063).
+addopts = "-q --capture=sys"

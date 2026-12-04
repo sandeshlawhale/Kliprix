@@ -1,3 +1,4 @@
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -9,6 +10,22 @@ from app.main import create_app
 from app.pipeline.review import VideoReaders
 
 FRONTEND_ORIGIN = "http://localhost:3000"
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Refuse fd-level output capture on Windows (AA-063).
+
+    MediaPipe's LiteRT logs through a Windows stderr HANDLE it keeps from its first log.
+    pytest's fd capture `dup2`s fd 2 at every test phase, which closes that handle; when a
+    thread then opens the next test's SQLite file and gets the same handle value, LiteRT's
+    "INFO: Creating LiteRT environment" lines are written into the database pages and the
+    test fails with "database disk image is malformed". `--capture=sys` (pyproject addopts)
+    never touches fd 2; `-s` is safe too."""
+    if sys.platform == "win32" and config.getoption("capture") == "fd":
+        raise pytest.UsageError(
+            "use --capture=sys or -s on Windows: fd capture lets native logs corrupt the "
+            "test databases (see tests/conftest.py)"
+        )
 
 
 @pytest.fixture(autouse=True)
