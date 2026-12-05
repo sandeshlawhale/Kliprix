@@ -24,6 +24,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.orm import Session
 
+from app.cli.console import safe_console
 from app.config import CLIP_QUALITY_MIN, AppConfig, load_config
 from app.core.files import write_json_atomic
 from app.db.engine import make_engine, make_session_factory
@@ -265,6 +266,7 @@ def main(argv: list[str] | None = None) -> int:
     rate.add_argument("--note", default="")
     commands.add_parser("report", help="good-clip ratio and score vs rating")
     args = parser.parse_args(argv)
+    safe_console()
     config = load_config()
     ratings = load_ratings(config.data_dir)
     if args.command == "report":
