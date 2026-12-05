@@ -492,6 +492,9 @@ def prompt_candidates(
             if value is not None
         }
         facts = moment_facts(seen, candidate.start, candidate.end, candidate.screen)
+        if candidate.found:
+            # D-077: what the transcript scan saw here, as a hint, not a verdict.
+            facts.insert(0, f"Found when reading the whole transcript: {candidate.found}")
         facts += chat_facts(seen, candidate)
         chat = chat_sample(seen, candidate.reaction_t or candidate.peak_t)
         result.append(

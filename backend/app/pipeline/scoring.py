@@ -8,7 +8,7 @@ from collections.abc import Mapping
 import numpy as np
 import numpy.typing as npt
 
-from app.config import AGREEMENT_FLOOR, AGREEMENT_LEVEL, MAD_TO_SIGMA, ROBUST_Z_MAX
+from app.config import AGREEMENT_FLOOR, AGREEMENT_LEVEL, MAD_TO_SIGMA, NORMALIZE_TOP_PERCENTILE
 
 FloatArray = npt.NDArray[np.float64]
 
@@ -52,8 +52,39 @@ def positive_z(values: FloatArray) -> FloatArray:
 
 
 def normalize(values: FloatArray) -> FloatArray:
-    """Robust z-score clipped to [0, ROBUST_Z_MAX] and scaled to 0-1 (docs/04 step 2)."""
-    return np.clip(robust_z(values), 0.0, ROBUST_Z_MAX) / ROBUST_Z_MAX
+    """0 at the median, 1 at the `NORMALIZE_TOP_PERCENTILE` percentile and above (D-076).
+
+    Replaces the clipped robust z-score: a signal that is 0 most of the time (sound events,
+    chat in a quiet stream) has a median absolute deviation of 0, so its z-score jumped to
+    the clip at any event and hundreds of seconds tied at 1.0; while loudness and motion
+    never reached it. With a percentile only the top stretch of each signal is 1."""
+    if len(values) == 0:
+        return values.astype(np.float64)
+    base = float(np.median(values))
+    top = float(np.percentile(values, NORMALIZE_TOP_PERCENTILE))
+    if top <= base:
+        top = float(np.max(values))
+    if top <= base:
+        return np.zeros(len(values))
+    return np.asarray(np.clip((values - base) / (top - base), 0.0, 1.0), dtype=np.float64)
+
+
+def trailing_mean(values: FloatArray, window: int) -> FloatArray:
+    """Mean of the `window` samples before each one (fewer at the start, 0 for the first)."""
+    sums = np.concatenate([[0.0], np.cumsum(values, dtype=np.float64)])
+    index = np.arange(len(values))
+    low = np.maximum(0, index - window)
+    counts = index - low
+    totals = sums[index] - sums[low]
+    return np.asarray(np.where(counts > 0, totals / np.maximum(counts, 1), 0.0), dtype=np.float64)
+
+
+def with_contrast(values: FloatArray, window: int, mix: float) -> FloatArray:
+    """`mix` parts of how far each second rises above the `window` seconds before it, plus
+    the rest of its level (D-076): the start of a fight after quiet scores above its 40th
+    minute of gunfire."""
+    rise = np.maximum(0.0, values - trailing_mean(values, window))
+    return np.asarray(mix * rise + (1.0 - mix) * values, dtype=np.float64)
 
 
 def combine(signals: Mapping[str, FloatArray], weights: Mapping[str, float]) -> FloatArray:

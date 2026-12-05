@@ -4,6 +4,7 @@ from pathlib import Path
 
 from app.db.models import VideoRow
 from app.jobs.state import checkpoints
+from app.jobs.video_pipeline import PROGRESS_AT
 
 
 def video(stage: str, progress: float) -> VideoRow:
@@ -19,10 +20,12 @@ def running(stage: str, progress: float, tmp_path: Path) -> tuple[str, str | Non
 
 
 def test_running_step_shows_its_own_percent(tmp_path: Path) -> None:
-    assert running("download", 0.175, tmp_path) == ("download", "50%")
-    # transcribe covers 0.56-0.92 of the video's bar
-    assert running("transcribe", 0.74, tmp_path) == ("transcribe", "50%")
-    assert running("motion", 0.55, tmp_path) == ("signals", "100%")
+    half_download = PROGRESS_AT["download"] / 2
+    assert running("download", half_download, tmp_path) == ("download", "50%")
+    # D-075: transcribe runs after the signals, from the end of motion to its own end.
+    half_transcribe = (PROGRESS_AT["motion"] + PROGRESS_AT["transcribe"]) / 2
+    assert running("transcribe", half_transcribe, tmp_path) == ("transcribe", "50%")
+    assert running("motion", PROGRESS_AT["motion"], tmp_path) == ("signals", "100%")
 
 
 def test_unmeasured_steps_show_no_number(tmp_path: Path) -> None:

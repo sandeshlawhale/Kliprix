@@ -304,6 +304,8 @@ def test_chat_is_ignored_near_the_stream_start() -> None:
     signals = {"chat": SignalFile(values=chat), "audio": SignalFile(values=audio)}
     items = [i for i in find_candidates(signals, float(duration)) if i.source == "signals"]
     by_peak = {item.peak_t: item for item in items}
-    assert by_peak[1800.0].score > by_peak[400.0].score
+    # D-076: both peaks may reach the top of the scale; what matters is that chat does not
+    # count at 400 s.
+    assert by_peak[1800.0].score >= by_peak[400.0].score
     assert by_peak[1800.0].signals.chat is not None
     assert by_peak[400.0].signals.chat is None

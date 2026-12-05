@@ -37,6 +37,24 @@ class SelectionAnswer(BaseModel):
     clips: list[LlmClip]
 
 
+class ScanRaw(BaseModel):
+    """One moment the transcript scan (D-077) named in a chunk."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    start: float
+    end: float
+    score: float = 0.5
+    kind: str = ""
+    why: str = ""
+
+
+class ScanAnswer(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    moments: list[ScanRaw] = Field(default_factory=list)
+
+
 class TitleText(BaseModel):
     """The text for one clip from the title step (D-043)."""
 

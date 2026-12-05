@@ -181,15 +181,71 @@ CHAT_TAIL_S = 10
 # Without a clear cause (event value below this), the window is peak - CHAT_FALLBACK_BEFORE_S.
 CHAT_CAUSE_MIN = 0.2
 CHAT_FALLBACK_BEFORE_S = 40
-# Scoring: moving-average window, robust z-score clip range, default signal weights.
+# Scoring: moving-average window, scaling, default signal weights.
 SMOOTH_WINDOW_S = 5
-ROBUST_Z_MAX = 6.0
+# D-076: each signal is scaled 0 at its median, 1 at this percentile (the top 0.5% of a
+# video's seconds: about a minute of a 3-hour stream).
+NORMALIZE_TOP_PERCENTILE = 99.5
 # Median absolute deviation to standard deviation for normally distributed data.
 MAD_TO_SIGMA = 1.4826
-# D-041: sound events carry most of the audio weight; loudness keeps a little (a streamer's voice
-# rising above their own level), motion less (it cannot tell a menu animation from a fight).
-SIGNAL_WEIGHTS: dict[str, float] = {"chat": 0.35, "sound": 0.35, "audio": 0.15, "motion": 0.15}
-CANDIDATE_COUNT = 12
+# D-076: the streamer's own reactions (talk: exclamations, repeated words, faster talk) weigh
+# as much as the sound events; chat stays the strongest single hint; loudness and motion are
+# small (motion cannot tell a menu animation from a fight). Missing signals renormalize.
+SIGNAL_WEIGHTS: dict[str, float] = {
+    "chat": 0.30, "sound": 0.25, "talk": 0.25, "audio": 0.10, "motion": 0.10,
+}  # fmt: skip
+# D-076: a rise counts, not only a level: these signals score CONTRAST_MIX parts how far they
+# rise above the mean of the CONTRAST_WINDOW_S before, plus the rest of their level.
+CONTRAST_SIGNALS = frozenset({"sound", "motion", "audio", "chat"})
+CONTRAST_WINDOW_S = 60
+CONTRAST_MIX = 0.5
+# The talk signal (D-076, `pipeline/highlight_signals.py`): words that count as exclamations
+# (lower case, stretched letters collapsed: "noooo" -> "no"), with TALK_BANG_WEIGHT more
+# when written with "!"; the same word TALK_BURST_MIN times within TALK_BURST_WINDOW_S; and
+# TALK_PACE_WEIGHT per word a second above the mean of the TALK_PACE_WINDOW_S before.
+TALK_EXCLAIMS = frozenset({
+    "oh", "ohh", "oho", "omg", "wow", "whoa", "wtf", "shit", "fuck", "fucking", "damn",
+    "holy", "nooo", "no", "yes", "yess", "yay", "wait", "run", "help", "bro", "dude",
+    "haha", "hahaha", "lol", "lmao", "gg", "ace", "clutch", "insane", "crazy", "what",
+    "arre", "arey", "are", "abe", "oye", "oyee", "bc", "mc", "bsdk", "bhago", "bachao",
+    "maaro", "maro", "bhai", "chalo", "hatt", "hat", "bas", "kya", "kyaa",
+    "अरे", "अबे", "ओह", "भागो", "बचाओ", "मारो", "हाहा", "वाह", "क्या", "भाई",
+})  # fmt: skip
+TALK_BANG_WEIGHT = 0.5
+TALK_BURST_MIN = 3
+TALK_BURST_WINDOW_S = 3.0
+TALK_PACE_WINDOW_S = 60
+TALK_PACE_WEIGHT = 0.5
+# Signal peaks per video (D-076): one per CANDIDATE_EVERY_S, between the bounds (a 3-hour
+# stream gets 36 instead of 12).
+CANDIDATE_EVERY_S = 300
+CANDIDATE_COUNT_MIN = 12
+CANDIDATE_COUNT_MAX = 40
+# A moment the transcript scan names merges into a signal window it overlaps by this share
+# of the shorter one (D-077); a merged window is at most CANDIDATE_MAX_WINDOW_S long.
+MERGE_OVERLAP_SHARE = 0.5
+CANDIDATE_MAX_WINDOW_S = 150.0
+# Cause first (D-078): a window starts at the earliest second in the CAUSE_LOOKBACK_S before
+# its peak that scores at least CAUSE_LEVEL x the peak, less CAUSE_LEAD_S, and stays inside
+# the gameplay around its peak (a screen at least SCENE_DULL_MIN menu, loading or waiting
+# ends it).
+CAUSE_LOOKBACK_S = 60
+CAUSE_LEVEL = 0.5
+CAUSE_LEAD_S = 8
+SCENE_DULL_MIN = 0.5
+# The transcript scan (D-077, `pipeline/transcript_scan.py`): chunks of SCAN_CHUNK_S that
+# overlap by SCAN_OVERLAP_S, one LLM call each; a timeline row of sounds, chat and screen
+# every SCAN_STEP_S (sounds of at least SCAN_SOUND_MIN, chat when at least SCAN_CHAT_MIN
+# messages); at most SCAN_CHUNK_CHARS of text per call; at most SCAN_PER_CHUNK moments per
+# chunk, each with a score of at least SCAN_MIN_SCORE.
+SCAN_CHUNK_S = 600.0
+SCAN_OVERLAP_S = 60.0
+SCAN_STEP_S = 10.0
+SCAN_SOUND_MIN = 0.3
+SCAN_CHAT_MIN = 5
+SCAN_CHUNK_CHARS = 24000
+SCAN_PER_CHUNK = 4
+SCAN_MIN_SCORE = 0.5
 CANDIDATE_MIN_DISTANCE_S = 60
 CANDIDATE_BEFORE_S = 25
 CANDIDATE_AFTER_S = 35
@@ -390,9 +446,12 @@ SOUND_GROUPS: dict[str, tuple[str, ...]] = {
     "music": ("Music",),
 }  # fmt: skip
 # How much each group adds to the sound signal (speech and music are facts for the LLM only).
+# D-076: the people (shouting, laughter, cheering) above the game: on the owner's streams
+# gunfire was the strongest sound in 400-1160 two-second windows per video, laughter in
+# 17-64, so gunfire alone decided the candidates.
 SOUND_EXCITEMENT: dict[str, float] = {
-    "gunfire": 1.0, "explosion": 1.0, "shouting": 1.0, "laughter": 1.0,
-    "cheering": 0.8, "crash": 0.8, "vehicle": 0.4,
+    "gunfire": 0.3, "explosion": 0.6, "shouting": 1.0, "laughter": 1.0,
+    "cheering": 0.8, "crash": 0.6, "vehicle": 0.3,
 }  # fmt: skip
 # Group values below this are not saved (keeps sound_events.json small).
 SOUND_SAVE_MIN = 0.1
@@ -401,6 +460,7 @@ SOUND_SAVE_MIN = 0.1
 LLM_TIMEOUT_S = 90.0
 LLM_SELECT_TEMPERATURE = 0.3
 LLM_TRANSLITERATE_TEMPERATURE = 0.2
+LLM_SCAN_TEMPERATURE = 0.2
 LLM_BACKOFF_S = (2.0, 6.0, 15.0)
 # Listing models and the connection test: the provider must answer within this time.
 LLM_LIST_TIMEOUT_S = 20.0

@@ -32,12 +32,14 @@ from app.llm.client import LlmClient
 from app.llm.prompts import clock
 from app.llm.transliterate import transliterate_words
 from app.pipeline.audio import AUDIO_FILE_NAME, ensure_audio_wav, run_audio
-from app.pipeline.candidates import Candidate, find_candidates, run_candidates
+from app.pipeline.candidates import Candidate, Found, find_candidates, run_candidates
+from app.pipeline.chat import ChatFile, run_chat
 from app.pipeline.chat import load_cached as load_chat
-from app.pipeline.chat import run_chat
 from app.pipeline.clip_picks import ClipPick, record_picks
+from app.pipeline.context.strategies import GENERIC, detect_strategy
 from app.pipeline.download import load_cached as load_download
 from app.pipeline.download import max_download_height, run_download
+from app.pipeline.highlight_signals import detection_signals
 from app.pipeline.hinglish import to_hinglish
 from app.pipeline.motion import run_motion
 from app.pipeline.parts import is_montage, normalized, words_for
@@ -79,6 +81,7 @@ from app.pipeline.transcribe import (
     whole_video,
 )
 from app.pipeline.transcript_clean import readable
+from app.pipeline.transcript_scan import ScanInputs, run_scan
 from app.sources.base import ChatMessage
 from app.sources.registry import resolve
 
@@ -285,10 +288,14 @@ class VideoPipeline:
         heard = readable(transcript)
 
         self._stage("candidates")
-        candidates = run_candidates(video_dir, signals, duration, analysis.screen, lag)
+        client = self._llm_client()
+        found = self._scan(heard, duration, meta.title or "", meta.channel, analysis, chat)
+        candidates = run_candidates(
+            video_dir, detection_signals(signals, duration, analysis.events, heard), duration,
+            analysis.screen, lag, found,
+        )  # fmt: skip
 
         self._stage("select")
-        client = self._llm_client()
         count = int(style.get("clips_per_video", 5))
         # Length follows the moment (D-035): up to 90 s whenever the LLM says it needs it.
         extended = True
@@ -362,19 +369,20 @@ class VideoPipeline:
         heard = readable(transcript)
 
         self._stage("candidates")
+        client = self._llm_client()
+        found = self._scan(heard, duration, title, channel, analysis, replay)
         exclude = [(start - CLIP_MIN_GAP_S, end + CLIP_MIN_GAP_S) for start, end in taken]
         candidates = find_candidates(
-            signals, duration, exclude=exclude, screen=analysis.screen, chat_lag=lag
-        )
+            detection_signals(signals, duration, analysis.events, heard), duration,
+            exclude=exclude, screen=analysis.screen, chat_lag=lag, found=found,
+        )  # fmt: skip
         logger.info("more clips video=%s taken=%s candidates=%s", self.video_id, len(taken),
                     len(candidates))  # fmt: skip
 
         chosen: list[SelectionClip] = []
         words: list[Word] = []
-        client: LlmClient | None = None
         if candidates:
             self._stage("select")
-            client = self._llm_client()
             chosen = select_more(
                 VideoFacts(title, channel, duration), candidates, heard, taken,
                 count=count, extended=True, client=client,
@@ -818,6 +826,32 @@ class VideoPipeline:
         if settings.whisper_model != "auto":
             return settings.whisper_model
         return pick_whisper_model(self.ctx.memory(), self.ctx.gpu_vram())
+
+    def _scan(
+        self,
+        heard: TranscriptFile | None,
+        duration: float,
+        title: str,
+        channel: str | None,
+        analysis: Analysis,
+        chat: ChatFile | None,
+    ) -> list[Found]:
+        """The transcript scan's moments (D-077) as candidates to add; none without speech.
+        Its LLM calls show as the "Find highlights" step's progress."""
+        if heard is None or not heard.segments:
+            return []
+        strategy = detect_strategy(title, channel)
+        with stage_timer("transcript_scan", video=self.video_id):
+            moments = run_scan(
+                self.ctx.video_dir(self.video_id), heard, duration, title, self._llm_client(),
+                ScanInputs(analysis.events, chat.items if chat else (), analysis.screen),
+                guidance=strategy.guidance if strategy is not GENERIC else "",
+                on_progress=lambda f: self._fraction("candidates", f),
+            )  # fmt: skip
+        return [
+            Found(m.start, m.end, m.score, f"{m.kind}: {m.why}" if m.kind else m.why)
+            for m in moments
+        ]
 
     def _llm_client(self) -> LlmClient:
         session = self.ctx.llm.get()

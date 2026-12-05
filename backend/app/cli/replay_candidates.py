@@ -4,9 +4,10 @@ Usage (from `backend/`):
     python -m app.cli.replay_candidates <video folder> [--moments FILE]
 
 The folder is a video's download folder (`DATA_DIR/downloads/<video id>`) with `info.json`
-and the saved `signals/` (and `chat.json` when the video has a chat replay). Nothing is
-downloaded, transcribed or sent to an LLM, and nothing in the folder is changed: the
-candidates are printed, not saved.
+and the saved `signals/` (and `chat.json` when the video has a chat replay). The saved
+`transcript.json` adds the talk signal, and a saved `transcript_scan.json` for that
+transcript adds the scan's moments (D-076, D-077). Nothing is downloaded, transcribed or
+sent to an LLM, and nothing in the folder is changed: the candidates are printed, not saved.
 
 `--moments` is a text file with one moment per line, its time first (`1:18:00`, `78:00` or
 `4680`) and anything after it a label. The replay prints which moments a candidate window
@@ -24,11 +25,16 @@ from pathlib import Path
 from app.cli.console import safe_console
 from app.config import load_config
 from app.jobs.video_pipeline import chat_lag
-from app.pipeline.candidates import Candidate, find_candidates
+from app.pipeline.candidates import Candidate, Found, find_candidates
 from app.pipeline.chat import load_cached as load_chat
 from app.pipeline.download import load_cached as load_download
+from app.pipeline.highlight_signals import detection_signals
 from app.pipeline.screen import load_screen
 from app.pipeline.signals import SignalFile, load_signal
+from app.pipeline.sound import load_events
+from app.pipeline.transcribe import load_cached as load_transcript
+from app.pipeline.transcript_clean import readable
+from app.pipeline.transcript_scan import saved_moments
 
 SIGNAL_NAMES = ("audio", "motion", "sound", "chat")
 
@@ -127,11 +133,19 @@ def main(argv: list[str] | None = None) -> int:
     chat = load_chat(folder)
     lag = chat_lag(chat.items, signals, duration) if chat is not None else None
     screen = load_screen(folder, duration)
+    heard = readable(load_transcript(folder))
+    found = (
+        [Found(m.start, m.end, m.score, m.kind) for m in saved_moments(folder, heard)]
+        if heard is not None
+        else []
+    )
+    signals = detection_signals(signals, duration, load_events(folder, duration), heard)
     print(f"video: {info.video.title} ({clock(duration)}), signals: {', '.join(signals)}")
+    print(f"transcript scan moments: {len(found)}")
     items = (
-        find_candidates(signals, duration, screen=screen, chat_lag=lag)
+        find_candidates(signals, duration, screen=screen, chat_lag=lag, found=found)
         if lag is not None
-        else find_candidates(signals, duration, screen=screen)
+        else find_candidates(signals, duration, screen=screen, found=found)
     )
     print(f"candidates: {len(items)}")
     _print_candidates(items)

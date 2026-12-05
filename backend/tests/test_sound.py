@@ -36,12 +36,14 @@ def test_groups_take_their_strongest_class() -> None:
 
 def test_excitement_ignores_speech_and_music() -> None:
     assert excitement({"speech": 0.9, "music": 0.9}) == 0.0
-    assert excitement({"gunfire": 0.5, "vehicle": 0.5}) == pytest.approx(0.5 + 0.2)
+    # D-076: the game's gunfire and vehicles weigh 0.3; people (shouting, laughter) 1.
+    assert excitement({"gunfire": 0.5, "vehicle": 0.5}) == pytest.approx(0.15 + 0.15)
+    assert excitement({"laughter": 0.5}) == pytest.approx(0.5)
 
 
 def test_per_second_repeats_each_window() -> None:
     values = per_second([{"gunfire": 0.5}, {}, {"shouting": 1.0}], 2.0, 7)
-    assert values == [0.5, 0.5, 0.0, 0.0, 1.0, 1.0, 0.0]
+    assert values == pytest.approx([0.15, 0.15, 0.0, 0.0, 1.0, 1.0, 0.0])
 
 
 def test_timeline_merges_repeats_and_skips_background() -> None:
@@ -110,7 +112,7 @@ def test_run_sound_writes_both_files_and_reuses_them(
     signal, events = run_sound(tmp_path, wav, 8.0, tmp_path / "models")
     assert len(signal.values) == 8
     assert signal.values[0] == 0.0
-    assert signal.values[-1] > 0.5
+    assert signal.values[-1] > 0.0
     assert load_events(tmp_path, 8.0) == events
     again, _ = run_sound(tmp_path, wav, 8.0, tmp_path / "models")
     assert again == signal
