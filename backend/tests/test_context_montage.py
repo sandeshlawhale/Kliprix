@@ -1,7 +1,8 @@
 """Montage clips (D-051): quiet gaps inside an action moment are skipped, a far setup line is
 joined in front, lengths count only what plays, and the part time helpers map captions."""
 
-from app.pipeline.context.boundaries import Core, Hints, Limits, resolve
+from app.config import MONTAGE_SPAN_MAX_S
+from app.pipeline.context.boundaries import Core, Hints, Limits, resolve, span_reach
 from app.pipeline.context.engine import ContextEngine, Moment
 from app.pipeline.context.montage import plan, quiet_gaps
 from app.pipeline.context.quality import Defect, validate
@@ -170,3 +171,11 @@ def test_talk_payoffs_do_not_chain_far() -> None:
     resolution = resolve(ctx, template, Core(110.0, 111.0, exact=True), LIMITS)
     # Only grown to the minimum length; the last kill (168 s) is not chained in.
     assert resolution.end < 160.0
+
+
+def test_action_clips_may_span_more_while_finding_their_setup() -> None:
+    """D-079: an action moment's span grows to MONTAGE_SPAN_MAX_S (its quiet gaps are skipped
+    later); a talk moment plays its whole span, so it stays at the length limit."""
+    ctx = context(VALORANT, round_words(), texts=KILLS)
+    assert span_reach(VALORANT.template("clutch"), LIMITS, ctx) == MONTAGE_SPAN_MAX_S
+    assert span_reach(VALORANT.template("funny"), LIMITS, ctx) == LIMITS.max_s

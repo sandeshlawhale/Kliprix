@@ -479,6 +479,16 @@ def pad(
     return padded_start, padded_end
 
 
+def span_reach(template: MomentTemplate, limits: Limits, ctx: ClipContext) -> float:
+    """How far the clip's span may grow while finding its setup and its answer (D-079). An
+    action moment that can become a montage (D-051) may span MONTAGE_SPAN_MAX_S: its quiet
+    gaps are skipped and `fit_length` still holds what plays to `limits.max_s`. Any other
+    clip plays its whole span, so it grows only to `limits.max_s`."""
+    if template.montage and ctx.observed:
+        return max(limits.max_s, MONTAGE_SPAN_MAX_S)
+    return limits.max_s
+
+
 def resolve(
     ctx: ClipContext,
     template: MomentTemplate,
@@ -493,13 +503,14 @@ def resolve(
     end, end_notes = _wanted_end(ctx, template, core, hints, high)
     notes += setup_notes + end_notes
     start = snap_start(start, low, core.start, ctx)
-    start, more = back_to_setup(start, end, low, limits.max_s, ctx)
+    reach = span_reach(template, limits, ctx)
+    start, more = back_to_setup(start, end, low, reach, ctx)
     notes += more
     if template.speech_led:
-        start, more = with_lead_in(start, end, core, template, low, limits.max_s, ctx)
+        start, more = with_lead_in(start, end, core, template, low, reach, ctx)
         notes += more
     end = snap_end(end, core.end, high, ctx)
-    end, more = on_to_answer(start, end, high, limits.max_s, ctx)
+    end, more = on_to_answer(start, end, high, reach, ctx)
     notes += more
     start, end, more = trim_dead_air(start, end, core, template, ctx)
     notes += more
