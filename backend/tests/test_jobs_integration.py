@@ -223,7 +223,7 @@ def test_three_links_run_unattended_and_failure_is_isolated(
     for video in (ok_a, ok_b):
         assert video["status"] == "done"
         assert [c["key"] for c in video["checkpoints"]] == [
-            "download", "chat", "signals", "candidates", "transcribe", "select", "edit"
+            "download", "chat", "signals", "transcribe", "candidates", "select", "edit"
         ]  # fmt: skip
         assert all(c["state"] == "done" for c in video["checkpoints"])
         assert video["checkpoints"][-1]["detail"] == "2/2"

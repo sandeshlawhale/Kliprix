@@ -229,6 +229,25 @@ TRANSCRIBE_CHUNK_S = 600
 UNCOVERED_MIN_S = 2.0
 # faster-whisper's own default beam size.
 WHISPER_BEAM_SIZE = 5
+# D-075, against repeated and made-up lines on long streams: a window decoded above this
+# temperature (Whisper's fallback when its text loops or makes no sense) stops feeding its
+# text to the next window; text spoken over a silence longer than this many seconds is
+# skipped. faster-whisper's defaults are 0.5 and off.
+WHISPER_PROMPT_RESET_TEMPERATURE = 0.0
+WHISPER_HALLUCINATION_SILENCE_S = 2.0
+# The transcript clip finding reads (D-075, `pipeline/transcript_clean.py`). A segment is
+# dropped when Whisper's mean token log-probability is under CLEAN_MIN_LOGPROB, its text
+# compresses better than CLEAN_MAX_COMPRESSION (it repeats itself; Whisper's own retry
+# trigger is 2.4), or it is probably not speech (no-speech probability over
+# CLEAN_NO_SPEECH_PROB with log-probability under CLEAN_NO_SPEECH_LOGPROB, Whisper's own
+# silence rule). The same line in a row is kept CLEAN_REPEAT_KEEP times when each follows the
+# last within CLEAN_REPEAT_GAP_S.
+CLEAN_MIN_LOGPROB = -1.0
+CLEAN_MAX_COMPRESSION = 2.4
+CLEAN_NO_SPEECH_PROB = 0.6
+CLEAN_NO_SPEECH_LOGPROB = -0.7
+CLEAN_REPEAT_KEEP = 2
+CLEAN_REPEAT_GAP_S = 5.0
 
 # Parakeet engine (D-028): NVIDIA Parakeet-TDT-0.6b-v2 int8 through sherpa-onnx, English only.
 PARAKEET_MODEL_NAME = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"

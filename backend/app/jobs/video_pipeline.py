@@ -76,21 +76,25 @@ from app.pipeline.transcribe import (
     plan_spans,
     run_transcribe,
     uncovered,
+    whole_video,
 )
+from app.pipeline.transcript_clean import readable
 from app.sources.base import ChatMessage
 from app.sources.registry import resolve
 
 logger = logging.getLogger(__name__)
 
 # Share of the video's progress bar for each stage (end of stage), from measured stage costs.
+# D-075: the whole video is transcribed before highlights are found (speech finds moments),
+# so transcription takes most of the bar and "candidates" (signals + transcript scan) follows.
 PROGRESS_AT = {
     "inspect": 0.01,
-    "download": 0.35,
-    "chat": 0.37,
-    "audio": 0.42,
-    "motion": 0.55,
-    "candidates": 0.56,
-    "transcribe": 0.92,
+    "download": 0.25,
+    "chat": 0.26,
+    "audio": 0.30,
+    "motion": 0.38,
+    "transcribe": 0.84,
+    "candidates": 0.92,
     "select": 0.99,
     "clips": 1.0,
 }
@@ -273,15 +277,15 @@ class VideoPipeline:
             lag = chat_lag(chat.items, signals, duration)
             signals["chat"] = run_chat_signal(video_dir, chat.items, duration, lag)
 
-        self._stage("candidates")
-        candidates = run_candidates(video_dir, signals, duration, analysis.screen, lag)
-
         self._stage("transcribe")
         language = str(style.get("caption_language", "en"))
-        spans = plan_spans(
-            [(c.start, c.end) for c in candidates.items], duration, thorough=settings.thorough_mode
-        )
-        transcript = self._transcribe(settings, language, spans, memory)
+        transcript = self._transcribe(settings, language, whole_video(duration), memory)
+        # Clip finding reads the transcript without Whisper's made-up lines; captions keep
+        # every word (D-075).
+        heard = readable(transcript)
+
+        self._stage("candidates")
+        candidates = run_candidates(video_dir, signals, duration, analysis.screen, lag)
 
         self._stage("select")
         client = self._llm_client()
@@ -290,13 +294,13 @@ class VideoPipeline:
         extended = True
         facts = VideoFacts(meta.title, meta.channel, duration)
         selection = run_select(
-            video_dir, facts, candidates.items, transcript,
+            video_dir, facts, candidates.items, heard,
             count=count, extended=extended, client=client,
             evidence=Evidence(
                 analysis.screen, analysis.events, chat.items if chat else (),
                 self._screen_text(candidates.items, duration),
             ),
-            **self._review_tools(duration, analysis.events, transcript, settings, language, memory),
+            **self._review_tools(duration, analysis.events, heard, settings, language, memory),
         )  # fmt: skip
 
         self._stage("clips")
@@ -335,7 +339,7 @@ class VideoPipeline:
             raise AppError(ErrorCode.VALIDATION_ERROR, SOURCE_GONE_MESSAGE)
         duration = info.probed_duration_s
 
-        self._stage("candidates")
+        self._stage("transcribe")
         # Cached signals load instantly; missing ones are computed again.
         analysis = self._audio_and_motion(duration, info.width, info.height, memory)
         signals = analysis.signals
@@ -347,6 +351,17 @@ class VideoPipeline:
             replay = load_chat(video_dir)
             if replay is not None:
                 lag = chat_lag(replay.items, signals, duration)
+        language = str(style.get("caption_language", "en"))
+        # The WAV may have been removed by a cleanup while the video stayed; rebuild it.
+        ensure_audio_wav(video_dir, duration, ffmpeg_path=self.ctx.config.ffmpeg_path,
+                         memory=memory, cancel=self.cancel)  # fmt: skip
+        # A video from before D-075 has only its candidate spans; the rest is added once.
+        transcript = self._transcribe(
+            settings, language, whole_video(duration), memory, extend=True
+        )
+        heard = readable(transcript)
+
+        self._stage("candidates")
         exclude = [(start - CLIP_MIN_GAP_S, end + CLIP_MIN_GAP_S) for start, end in taken]
         candidates = find_candidates(
             signals, duration, exclude=exclude, screen=analysis.screen, chat_lag=lag
@@ -358,26 +373,17 @@ class VideoPipeline:
         words: list[Word] = []
         client: LlmClient | None = None
         if candidates:
-            self._stage("transcribe")
-            language = str(style.get("caption_language", "en"))
-            # The WAV may have been removed by a cleanup while the video stayed; rebuild it.
-            ensure_audio_wav(video_dir, duration, ffmpeg_path=self.ctx.config.ffmpeg_path,
-                             memory=memory, cancel=self.cancel)  # fmt: skip
-            spans = plan_spans(
-                [(c.start, c.end) for c in candidates], duration, thorough=settings.thorough_mode
-            )
-            transcript = self._transcribe(settings, language, spans, memory, extend=True)
             self._stage("select")
             client = self._llm_client()
             chosen = select_more(
-                VideoFacts(title, channel, duration), candidates, transcript, taken,
+                VideoFacts(title, channel, duration), candidates, heard, taken,
                 count=count, extended=True, client=client,
                 evidence=Evidence(
                     analysis.screen, analysis.events, replay.items if replay else (),
                     self._screen_text(candidates, duration),
                 ),
                 **self._review_tools(
-                    duration, analysis.events, transcript, settings, language, memory
+                    duration, analysis.events, heard, settings, language, memory
                 ),
             )  # fmt: skip
             words = all_words(transcript)
@@ -667,8 +673,9 @@ class VideoPipeline:
                 return None
             finally:
                 self._hold_progress = False
-            state["words"] = all_words(widened)
-            return widened
+            heard = readable(widened)
+            state["words"] = all_words(heard)
+            return heard
 
         return {"reviewer": review, "widen": widen}
 

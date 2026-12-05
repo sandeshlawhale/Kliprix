@@ -14,11 +14,14 @@ from app.pipeline.hinglish import needs_transliteration, to_hinglish
 from app.pipeline.transcribe import (
     HINGLISH_INITIAL_PROMPT,
     TRANSCRIPT_FILE_NAME,
+    TRANSCRIPT_VERSION,
     Segment,
     Span,
+    TranscriptFile,
     Word,
     candidate_spans,
     contains_devanagari,
+    covers,
     load_cached,
     merge_ranges,
     plan_spans,
@@ -26,6 +29,7 @@ from app.pipeline.transcribe import (
     run_transcribe,
     split_spans,
     uncovered,
+    whole_video,
 )
 
 RATE = 16000
@@ -150,6 +154,52 @@ def test_run_transcribe_extend_only_runs_new_parts(tmp_path: Path) -> None:
 
 def _fail_factory() -> FakeRunner:
     raise RuntimeError("model download failed")
+
+
+class StopAfterFirst(FakeRunner):
+    """Transcribes one piece, then fails as a crash or cancel would."""
+
+    def transcribe(self, *args: Any, **kwargs: Any) -> tuple[list[Segment], str | None]:
+        if self.calls:
+            raise RuntimeError("stopped")
+        return super().transcribe(*args, **kwargs)
+
+
+def test_a_stopped_run_keeps_its_pieces_and_goes_on_later(tmp_path: Path) -> None:
+    wav = tmp_path / "audio.wav"
+    _write_wav(wav, 30)
+    spans = whole_video(30.0)
+    with pytest.raises(AppError):
+        run_transcribe(
+            tmp_path, wav, [Span(0.0, 10.0), Span(10.0, 20.0), Span(20.0, 30.0)],
+            caption_language="en", runner_factory=StopAfterFirst,
+        )  # fmt: skip
+    saved = load_cached(tmp_path)
+    assert saved is not None and saved.spans == [(0.0, 10.0)]
+    rest = FakeRunner()
+    result = run_transcribe(
+        tmp_path, wav, spans, caption_language="en", runner_factory=lambda: rest
+    )
+    assert [call[0] for call in rest.calls] == [10.0]
+    assert result.spans == [(0.0, 30.0)]
+    assert covers(result, spans)
+
+
+def test_an_old_transcript_is_made_again(tmp_path: Path) -> None:
+    wav = tmp_path / "audio.wav"
+    _write_wav(wav, 10)
+    old = TranscriptFile(version=1, language="hi", spans=[(0.0, 10.0)], segments=[])
+    (tmp_path / TRANSCRIPT_FILE_NAME).write_text(old.model_dump_json(), encoding="utf-8")
+    runner = FakeRunner()
+    result = run_transcribe(
+        tmp_path, wav, [Span(0.0, 10.0)], caption_language="en", runner_factory=lambda: runner
+    )
+    assert len(runner.calls) == 1
+    assert result.version == TRANSCRIPT_VERSION
+
+
+def test_whole_video_is_cut_into_chunks() -> None:
+    assert whole_video(1300.0) == [Span(0.0, 600.0), Span(600.0, 1200.0), Span(1200.0, 1300.0)]
 
 
 def test_run_transcribe_hinglish_uses_roman_prompt(tmp_path: Path) -> None:

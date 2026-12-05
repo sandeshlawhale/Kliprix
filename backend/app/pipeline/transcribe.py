@@ -1,7 +1,9 @@
 """Stage 7, transcribe: `transcript.json` with word timestamps (docs/04, 08, D-012).
 
-Candidate-first: only candidate spans (candidate +/- 30 s, overlaps merged) are transcribed,
-unless the video is at most 20 minutes long or "Thorough mode" is on. Each span is read from
+Whole video (D-075): the first run transcribes all of it, so speech can find moments and
+every later step (review, more clips) reads saved words. The transcript is saved after every
+chunk, so a stopped run goes on where it stopped instead of starting again. A custom clip
+still transcribes only its range when no whole transcript exists. Each span is read from
 `audio.wav` on its own, so a long WAV is never loaded whole. The Whisper model is loaded for
 the stage and released afterwards (docs/11).
 """
@@ -28,6 +30,8 @@ from app.config import (
     TRANSCRIBE_MARGIN_S,
     UNCOVERED_MIN_S,
     WHISPER_BEAM_SIZE,
+    WHISPER_HALLUCINATION_SILENCE_S,
+    WHISPER_PROMPT_RESET_TEMPERATURE,
 )
 from app.core.cuda_libs import register_cuda_libraries
 from app.core.errors import AppError, ErrorCode
@@ -38,6 +42,9 @@ from app.pipeline.audio import PCM16_SCALE
 logger = logging.getLogger(__name__)
 
 TRANSCRIPT_FILE_NAME = "transcript.json"
+# Version 2 (D-075): made with the loop-breaking Whisper settings and with each segment's
+# confidence. Older transcripts are made again (their repeated lines misled the LLM).
+TRANSCRIPT_VERSION: Literal[2] = 2
 WHISPER_MODELS_DIR = "whisper"
 TIME_DECIMALS = 2
 
@@ -76,6 +83,10 @@ class Segment(BaseModel):
     end: float = Field(ge=0)
     text: str
     words: list[Word]
+    # Whisper's confidence in the segment (D-075); None for Parakeet and older files.
+    avg_logprob: float | None = None
+    compression_ratio: float | None = None
+    no_speech_prob: float | None = None
 
 
 class TranscriptFile(BaseModel):
@@ -84,7 +95,7 @@ class TranscriptFile(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    version: Literal[1] = 1
+    version: Literal[1, 2] = TRANSCRIPT_VERSION
     language: str | None
     spans: list[tuple[float, float]]
     segments: list[Segment]
@@ -133,6 +144,16 @@ def split_spans(spans: Sequence[Span], chunk_s: float) -> list[Span]:
             start += chunk_s
         pieces.append(Span(start, span.end))
     return pieces
+
+
+def whole_video(duration_s: float) -> list[Span]:
+    """The whole video in pieces of at most `TRANSCRIBE_CHUNK_S` (D-075)."""
+    return split_spans([Span(0.0, duration_s)], TRANSCRIBE_CHUNK_S)
+
+
+def covers(transcript: TranscriptFile, spans: Sequence[Span]) -> bool:
+    """True when every part of `spans` is already transcribed."""
+    return not uncovered(spans, transcript.spans)
 
 
 def plan_spans(
@@ -242,6 +263,12 @@ class WhisperRunner:
             word_timestamps=True,
             vad_filter=True,
             beam_size=WHISPER_BEAM_SIZE,
+            # D-075: the Roman Hinglish prompt only works while Whisper conditions on earlier
+            # text, so conditioning stays on; a window that needed a temperature fallback
+            # (a loop or garbage) drops the earlier text instead of feeding it forward, and
+            # text over long silences (made-up lines) is skipped.
+            prompt_reset_on_temperature=WHISPER_PROMPT_RESET_TEMPERATURE,
+            hallucination_silence_threshold=WHISPER_HALLUCINATION_SILENCE_S,
         )
         segments: list[Segment] = []
         for raw in raw_segments:
@@ -262,6 +289,9 @@ class WhisperRunner:
                     end=round(offset_s + raw.end, TIME_DECIMALS),
                     text=raw.text.strip(),
                     words=words,
+                    avg_logprob=round(raw.avg_logprob, 3),
+                    compression_ratio=round(raw.compression_ratio, 3),
+                    no_speech_prob=round(raw.no_speech_prob, 3),
                 )
             )
             on_seconds(raw.end)
@@ -340,34 +370,33 @@ def run_transcribe(
     engine: Engine = "whisper",
     extend: bool = False,
 ) -> TranscriptFile:
-    """Transcribe `spans` of `wav` into `transcript.json` (skipped when a valid copy made by
-    the same `engine` exists).
+    """Transcribe the parts of `spans` that `transcript.json` does not hold yet and add them.
 
-    With `extend` (more clips, D-034) a saved transcript of any engine is kept and only the
-    parts of `spans` it does not cover are transcribed and added to it; the saved `engine`
-    stays. Nothing runs when it covers them all.
+    A saved transcript is reused only when it is current (`TRANSCRIPT_VERSION`) and, without
+    `extend`, made by the same `engine`; with `extend` (more clips, review zones) one of any
+    engine is kept and its `engine` stays. Nothing runs when it covers `spans`. The file is
+    written after every piece, so a cancel or crash keeps what was done (D-075).
 
     Raises:
         AppError TRANSCRIBE_FAILED: the model could not be loaded or failed.
         AppError MODEL_DOWNLOAD_FAILED: the runner could not download its model.
         CommandCancelledError: `cancel` was set.
     """
-    base_transcript = load_cached(video_dir) if extend else None
-    if base_transcript is not None:
-        spans = split_spans(uncovered(spans, base_transcript.spans), TRANSCRIBE_CHUNK_S)
+    base = load_cached(video_dir) if extend else load_cached(video_dir, engine)
+    if base is not None and base.version != TRANSCRIPT_VERSION:
+        logger.info("transcript version %s is old; transcribing again", base.version)
+        base = None
+    if base is not None:
+        spans = split_spans(uncovered(spans, base.spans), TRANSCRIBE_CHUNK_S)
         if not spans:
-            return base_transcript
-    else:
-        cached = load_cached(video_dir, engine)
-        if cached is not None:
-            return cached
+            return base
     hinglish = caption_language == "hinglish"
     language = HINGLISH_LANGUAGE if hinglish else None
     prompt = HINGLISH_INITIAL_PROMPT if hinglish else None
     total = sum(span.length for span in spans) or 1.0
     done = 0.0
-    segments: list[Segment] = []
-    languages: list[str] = []
+    transcript = base or TranscriptFile(language=None, spans=[], segments=[], engine=engine)
+    languages: list[str] = [transcript.language] if transcript.language else []
     try:
         runner = runner_factory()
     except (RuntimeError, ValueError, OSError) as exc:
@@ -382,18 +411,19 @@ def run_transcribe(
             if cancel is not None and cancel.is_set():
                 raise CommandCancelledError("transcription was cancelled")
             samples = read_span(wav, span)
-            base = done
+            base_done = done
 
-            def report(seconds: float, base: float = base, span: Span = span) -> None:
+            def report(seconds: float, base_done: float = base_done, span: Span = span) -> None:
                 if on_progress is not None:
-                    on_progress(min(1.0, (base + min(seconds, span.length)) / total))
+                    on_progress(min(1.0, (base_done + min(seconds, span.length)) / total))
 
             found, detected = runner.transcribe(
                 samples, span.start, language, prompt, cancel, report
             )
-            segments.extend(found)
             if detected and found:
                 languages.append(detected)
+            transcript = _added(transcript, span, found, languages)
+            write_json_atomic(video_dir / TRANSCRIPT_FILE_NAME, transcript)
             done += span.length
             if on_progress is not None:
                 on_progress(min(1.0, done / total))
@@ -404,25 +434,24 @@ def run_transcribe(
         # Release the model right away; on low-RAM machines it is the largest object.
         del runner
         gc.collect()
-    language_code = max(set(languages), key=languages.count) if languages else None
-    new_spans = [(round(s.start, TIME_DECIMALS), round(s.end, TIME_DECIMALS)) for s in spans]
-    if base_transcript is not None:
-        transcript = TranscriptFile(
-            language=base_transcript.language or language_code,
-            spans=merge_ranges([*base_transcript.spans, *new_spans]),
-            segments=sorted([*base_transcript.segments, *segments], key=lambda s: s.start),
-            engine=base_transcript.engine,
-        )
-    else:
-        transcript = TranscriptFile(
-            language=language_code, spans=new_spans, segments=segments, engine=engine
-        )
-    write_json_atomic(video_dir / TRANSCRIPT_FILE_NAME, transcript)
     logger.info(
         "transcript saved engine=%s spans=%s segments=%s language=%s",
-        engine,
+        transcript.engine,
         len(spans),
-        len(segments),
-        language_code,
+        len(transcript.segments),
+        transcript.language,
     )
     return transcript
+
+
+def _added(
+    transcript: TranscriptFile, span: Span, found: Sequence[Segment], languages: Sequence[str]
+) -> TranscriptFile:
+    """`transcript` with one more transcribed piece."""
+    piece = (round(span.start, TIME_DECIMALS), round(span.end, TIME_DECIMALS))
+    return TranscriptFile(
+        language=max(set(languages), key=languages.count) if languages else None,
+        spans=merge_ranges([*transcript.spans, piece]),
+        segments=sorted([*transcript.segments, *found], key=lambda s: s.start),
+        engine=transcript.engine,
+    )

@@ -24,7 +24,7 @@ from app.pipeline.parts import total
 from app.render.censor import BlurBox
 from app.sources.base import SOURCE_FILE_NAME
 
-CheckpointKey = Literal["download", "chat", "signals", "candidates", "transcribe", "select", "edit"]
+CheckpointKey = Literal["download", "chat", "signals", "transcribe", "candidates", "select", "edit"]
 CheckpointStateName = Literal["pending", "running", "paused", "done", "skipped", "failed"]
 
 

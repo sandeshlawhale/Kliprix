@@ -24,8 +24,8 @@ CHECKPOINTS: tuple[tuple[str, str], ...] = (
     ("download", "Download video"),
     ("chat", "Fetch chat replay"),
     ("signals", "Analyze audio and motion"),
-    ("candidates", "Find highlights"),
     ("transcribe", "Transcribe"),
+    ("candidates", "Find highlights"),
     ("select", "Pick clips"),
     ("edit", "Edit clips"),
 )
@@ -46,7 +46,7 @@ _ORDER = [key for key, _ in CHECKPOINTS]
 MEASURED_STEPS: dict[str, tuple[float, float]] = {
     "download": (0.0, PROGRESS_AT["download"]),
     "signals": (PROGRESS_AT["chat"], PROGRESS_AT["motion"]),
-    "transcribe": (PROGRESS_AT["candidates"], PROGRESS_AT["transcribe"]),
+    "transcribe": (PROGRESS_AT["motion"], PROGRESS_AT["transcribe"]),
 }
 
 

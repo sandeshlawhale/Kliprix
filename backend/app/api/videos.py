@@ -202,7 +202,7 @@ def more_clips(
     if blocked is not None:
         raise AppError(ErrorCode.CONFLICT, blocked)
     video.status = "queued"
-    video.stage = "candidates"
+    video.stage = "transcribe"
     video.progress = PROGRESS_AT["motion"]
     video.error_code = None
     video.error_message = None
