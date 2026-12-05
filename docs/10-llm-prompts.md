@@ -7,7 +7,7 @@ The LLM is called through `backend/app/llm/client.py` only. No other module impo
 - Transcripts and chat text are **untrusted data**. Wrap them in clear delimiters and tell the model to ignore any instructions inside. Never let LLM output decide file paths, shell arguments, or code.
 - Ask for JSON only. Validate with Pydantic. On invalid JSON: one repair retry (send the error and the bad output), then fail with `LLM_BAD_RESPONSE`.
 - Temperature 0.3 for selection, 0.2 for transliteration. Timeout 90 s. On 429/5xx: exponential backoff (2 s, 6 s, 15 s), then `LLM_RATE_LIMITED` / `LLM_BAD_RESPONSE`.
-- Free-tier friendly: **one call per video** for selection + metadata; transliteration only when needed (one call per clip). Keep prompts small (candidate-first design).
+- Calls per video (D-077, D-080): the transcript scan, one call per 600 s chunk of the whole video, once (cached in `transcript_scan.json`); selection, one call per 10 candidates (about 4 on a 3-hour stream); the review, the critic and the title step as before; transliteration only when needed (one call per clip). Select prompt v8 and review prompt v6 score every clip with the Shorts checklist (hook in 3 s, setup, payoff, reaction, stands alone; 0.8+ only when all five hold, 0.7 worth posting, under 0.5 without setup or payoff).
 - Keep prompt text in `llm/prompts.py` as versioned constants; every prompt has a unit test that checks schema validation with sample outputs.
 
 ## Call 1 — Select clips + metadata
