@@ -30,6 +30,7 @@ from app.pipeline.review import (
 )
 from app.pipeline.screen_text import ScreenText
 from app.pipeline.select import (
+    BELOW_BAR,
     SelectionClip,
     VideoFacts,
     auto_fixed,
@@ -233,8 +234,11 @@ def test_round_one_drafts_twice_as_many(tmp_path: Path) -> None:
         client=Llm(), reviewer=reviewer,  # type: ignore[arg-type]
     )  # fmt: skip
     assert "up to 4 moments" in systems[0]
-    # D-071: the 0.5 draft is under the quality bar and nothing fills its slot.
-    assert [(c.llm_score, c.verdict) for c in result.clips] == [(0.9, "not mentioned by reviewer")]
+    # D-071, D-081: the 0.5 draft is under the bar; it fills the floor, marked as such.
+    assert [(c.llm_score, c.verdict) for c in result.clips] == [
+        (0.9, "not mentioned by reviewer"),
+        (0.5, BELOW_BAR),
+    ]
 
 
 def draft_answer(candidate: int, score: float) -> LlmClip:

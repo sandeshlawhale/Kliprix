@@ -14,9 +14,9 @@ from dataclasses import dataclass, field
 
 from app.config import LLM_LINE_MAX_CHARS, LLM_PROMPT_MAX_CHARS
 
-SELECT_PROMPT_VERSION = 7
+SELECT_PROMPT_VERSION = 8
 TITLE_PROMPT_VERSION = 1
-REVIEW_PROMPT_VERSION = 5
+REVIEW_PROMPT_VERSION = 6
 CRITIC_PROMPT_VERSION = 1
 SCAN_PROMPT_VERSION = 1
 TRANSLITERATE_PROMPT_VERSION = 1
@@ -36,7 +36,7 @@ CHAT_LINE_MAX_CHARS = 80
 # with what the other stages found: what is on screen, the sound events, and what chat said.
 # Gameplay without commentary is judged by those facts. Titles follow a creator's voice with
 # examples instead of repeating the transcript.
-SELECT_SYSTEM_V7 = """\
+SELECT_SYSTEM_V8 = """\
 You are the editor of a channel's shorts. From the candidates, choose up to {count} \
 moments that work as standalone vertical shorts for YouTube Shorts, Instagram Reels and \
 LinkedIn.
@@ -74,7 +74,15 @@ nothing happens (no speech and no action in the facts). Do not repeat a moment a
 overlap clips.
 
 Order: list the clips from most to least important. "score" is your judgment of how strong \
-the moment is (0 to 1), not the signal score.
+the moment is as a short (0 to 1), not the signal score. Score with this checklist: \
+(1) hook: something said or happening in the first 3 seconds makes a viewer stay; \
+(2) setup: a viewer who never saw the stream understands what is going on; (3) payoff: the \
+joke lands, the fight is won or lost, the story reaches its point, inside the clip; \
+(4) reaction: the streamer's, the friends' or chat's reaction is in the clip; (5) it stands \
+alone. 0.8 or more only when all five hold; 0.7 is a clip worth posting; a clip without its \
+setup or its payoff scores under 0.5. You may see only some of the video's candidates (the \
+rest are judged in other calls on the same scale), so score every clip on that scale, not \
+against the others you see.
 
 Length: {length_rule}
 
@@ -233,8 +241,10 @@ conflict, surprising, reaction, play or opinion. "title" at most 7 words and 40 
 no emojis, no quotes at the ends. "youtube_title" at most 100 characters. \
 "youtube_description" at most 300 characters, two sentences at most. "hashtags" 3 to 6 \
 items, each starting with # and without spaces. "linkedin_post" at most 600 characters. \
-"reason" one sentence naming the evidence. "score" 0 to 1, your judgment. Write all text \
-in {language}."""
+"reason" one sentence naming the evidence. "score" 0 to 1 by the checklist: a hook in the \
+first 3 seconds, a setup a new viewer understands, the payoff inside the clip, the reaction, \
+and it stands alone; 0.8 or more only when all five hold, 0.7 is worth posting, under 0.5 \
+when the setup or the payoff is missing. Write all text in {language}."""
 
 
 def _game_rule(guidance: str) -> str:
@@ -351,7 +361,7 @@ def select_system(
     """`extended` is kept for old callers; the length rule no longer depends on it (D-035).
     `guidance` is the detected game's paragraph (D-050)."""
     del extended
-    return SELECT_SYSTEM_V7.format(
+    return SELECT_SYSTEM_V8.format(
         count=count, length_rule=LENGTH_RULE, text_style=TEXT_STYLE, language="English",
         game_rule=_game_rule(guidance), moment_types=_types_text(moment_types),
     )  # fmt: skip

@@ -20,9 +20,9 @@ import re
 import unicodedata
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -30,6 +30,8 @@ from app.config import (
     AUTO_CLIP_MIN_S,
     CLIP_CONTEXT_BEFORE_S,
     CLIP_EXTENDED_MAX_S,
+    CLIP_FLOOR,
+    CLIP_FLOOR_SCORE_MIN,
     CLIP_LEAD_PAD_S,
     CLIP_MIN_GAP_S,
     CLIP_MIN_S,
@@ -49,6 +51,8 @@ from app.config import (
     REVIEW_STEP_S,
     REVIEW_WORKERS,
     REVIEW_ZONE_S,
+    SELECT_BATCH_PICKS,
+    SELECT_BATCH_SIZE,
     SELECT_SPARES,
     SENTENCE_SNAP_S,
     SPEECH_FLOOR,
@@ -702,6 +706,53 @@ def build_selection(
     return SelectionFile(clips=accepted)
 
 
+def ask_drafts(
+    facts: VideoFacts,
+    candidates: Sequence[PromptCandidate],
+    drafts: int,
+    strategy: GameStrategy,
+    extended: bool,
+    client: LlmClient,
+    *,
+    taken: Sequence[Window] = (),
+    video_facts: Sequence[str] = (),
+) -> SelectionAnswer:
+    """Round 1 (D-080): one call per SELECT_BATCH_SIZE candidates, so a long stream's 30-40
+    candidates each keep enough transcript in the prompt. With more than one batch each call
+    names at most SELECT_BATCH_PICKS drafts; the answers are joined and `build_selection`
+    keeps the best by the checklist score. A batch whose answer is unusable is skipped.
+
+    Raises:
+        AppError: LLM_AUTH_FAILED or LLM_RATE_LIMITED from any call; LLM_BAD_RESPONSE when
+            no batch gave a usable answer.
+    """
+    batches = [
+        candidates[i : i + SELECT_BATCH_SIZE] for i in range(0, len(candidates), SELECT_BATCH_SIZE)
+    ]
+    picks = drafts if len(batches) <= 1 else min(drafts, SELECT_BATCH_PICKS)
+    system = system_for(picks, extended, strategy)
+    clips: list[LlmClip] = []
+    failure: AppError | None = None
+    for batch in batches:
+        user = select_user(
+            facts.title, facts.channel, facts.duration_s, picks, batch, taken=taken,
+            video_facts=video_facts,
+        )  # fmt: skip
+        try:
+            answer = client.complete_json(system, user, SelectionAnswer, LLM_SELECT_TEMPERATURE)
+        except AppError as error:
+            if error.code is not ErrorCode.LLM_BAD_RESPONSE:
+                raise
+            logger.warning("draft batch from candidate %s skipped: %s", batch[0].id, error)
+            failure = error
+            continue
+        clips += answer.clips
+    if failure is not None and not clips:
+        raise failure
+    logger.info("draft batches=%s drafts=%s", len(batches), len(clips))
+    return SelectionAnswer(clips=clips)
+
+
 def run_select(
     video_dir: Path,
     facts: VideoFacts,
@@ -729,13 +780,10 @@ def run_select(
     seen = evidence or Evidence()
     strategy = strategy_for(facts, seen)
     drafts = draft_count(count, reviewer)
-    user = select_user(
-        facts.title, facts.channel, facts.duration_s, drafts,
-        prompt_candidates(candidates, transcript, seen), video_facts=video_facts(seen),
+    answer = ask_drafts(
+        facts, prompt_candidates(candidates, transcript, seen), drafts, strategy, extended,
+        client, video_facts=video_facts(seen),
     )  # fmt: skip
-    answer = client.complete_json(
-        system_for(drafts, extended, strategy), user, SelectionAnswer, LLM_SELECT_TEMPERATURE
-    )
     drafted = build_selection(
         answer, candidates, facts, transcript, pool_size(drafts, reviewer), extended
     ).clips
@@ -782,14 +830,10 @@ def select_more(
     seen = evidence or Evidence()
     strategy = strategy_for(facts, seen)
     drafts = draft_count(count, reviewer)
-    user = select_user(
-        facts.title, facts.channel, facts.duration_s, drafts,
-        prompt_candidates(candidates, transcript, seen), taken=taken,
-        video_facts=video_facts(seen),
+    answer = ask_drafts(
+        facts, prompt_candidates(candidates, transcript, seen), drafts, strategy, extended,
+        client, taken=taken, video_facts=video_facts(seen),
     )  # fmt: skip
-    answer = client.complete_json(
-        system_for(drafts, extended, strategy), user, SelectionAnswer, LLM_SELECT_TEMPERATURE
-    )
     drafted = build_selection(
         answer, candidates, facts, transcript, pool_size(drafts, reviewer), extended, taken
     ).clips
@@ -870,20 +914,34 @@ def finish(
         screen=evidence.screen, events=evidence.events, text=evidence.text,
     )  # fmt: skip
     if reviewer is None:
-        pool = [d.model_copy(update={"verdict": NO_REVIEW}) for d in drafts if passes(d)]
+        passed = [d for d in drafts if passes(d)]
+        chosen_drafts = with_floor(passed, drafts, count, llm_score)
+        pool = [
+            d.model_copy(update={"verdict": NO_REVIEW if d in passed else BELOW_BAR})
+            for d in chosen_drafts
+        ]
         moments = [
-            Moment(key=i, start=c.start, end=c.end, llm_score=c.score, group=0 if c.from_llm else 1,
+            Moment(key=i, start=c.start, end=c.end, llm_score=c.score,
+                   group=0 if c.from_llm and c.verdict == NO_REVIEW else 1,
                    limits=_limits(c, AUTO_CLIP_MIN_S), moment_type=c.moment_type,
                    setup_at=c.setup_at)
             for i, c in enumerate(pool)
         ]  # fmt: skip
     else:
-        entries = review_pool(drafts, count, facts, transcript, client, reviewer, engine)
-        entries = [e for e in entries if e.tier != DROPPED_TIER and passes(e.clip)]
+        reviewed = review_pool(drafts, count, facts, transcript, client, reviewer, engine)
+        usable = [e for e in reviewed if e.tier != DROPPED_TIER]
+        good = [e for e in usable if passes(e.clip)]
+        entries = with_floor(good, usable, count, lambda e: llm_score(e.clip))
         pool = [
-            entry.clip.model_copy(update={"verdict": VERDICTS[entry.tier]}) for entry in entries
+            entry.clip.model_copy(
+                update={"verdict": VERDICTS[entry.tier] if entry in good else BELOW_BAR}
+            )
+            for entry in entries
         ]
-        moments = [entry.moment(i) for i, entry in enumerate(entries)]
+        moments = [
+            entry.moment(i) if entry in good else replace(entry.moment(i), group=1)
+            for i, entry in enumerate(entries)
+        ]
     chosen = engine.select(moments, count, taken, client, facts.title)
     clips = [_placed_clip(pool[item.moment.key], item) for item in chosen]
     logger.info(
@@ -903,6 +961,37 @@ VERDICTS = {
     2: "kept by reviewer (draft times)",
     3: "dropped by reviewer",
 }
+
+
+BELOW_BAR = "below the quality bar (floor)"
+
+_Item = TypeVar("_Item")
+
+
+def with_floor(
+    passed: Sequence[_Item],
+    usable: Sequence[_Item],
+    count: int,
+    score: Callable[[_Item], float],
+) -> list[_Item]:
+    """The quality floor (D-081): the clips that passed the bar, and when fewer than
+    CLIP_FLOOR (or `count`) did, the best other `usable` ones (never reviewer-dropped) whose
+    score is at least CLIP_FLOOR_SCORE_MIN, best first, up to that floor."""
+    missing = min(CLIP_FLOOR, count) - len(passed)
+    if missing <= 0:
+        return list(passed)
+    others = sorted(
+        (item for item in usable if item not in passed and score(item) >= CLIP_FLOOR_SCORE_MIN),
+        key=lambda item: -score(item),
+    )[:missing]
+    if others:
+        logger.info("quality floor: %s clip(s) below the bar added", len(others))
+    return [*passed, *others]
+
+
+def llm_score(clip: SelectionClip) -> float:
+    """The LLM's score of a clip it chose; 0 for a placeholder it did not choose."""
+    return clip.score if clip.from_llm else 0.0
 
 
 def passes(clip: SelectionClip) -> bool:

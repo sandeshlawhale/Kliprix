@@ -378,7 +378,7 @@ OCR_TEXTS_MAX = 12
 # frames); round 2 sends those descriptions (and the frames) back to the LLM, which keeps,
 # fixes or drops each draft and picks the best.
 REVIEW_DRAFT_FACTOR = 2
-REVIEW_DRAFT_MAX = 10
+REVIEW_DRAFT_MAX = 12
 # D-074: 45 s (was 20): the cause of a chase or the result of a challenge was outside a 20 s
 # zone. The transcript is widened to the zone before the review (only missing parts).
 REVIEW_ZONE_S = 45.0
@@ -575,6 +575,16 @@ CLIP_QUALITY_MIN = 0.7
 # unverified, dangling end), at most CRITIC_MAX_CLIPS clips per video.
 CRITIC_ENABLED = True
 CRITIC_MAX_CLIPS = 4
+# Quality floor (D-081): when fewer than CLIP_FLOOR clips pass the bar, the best clips the
+# reviewer did not drop and that scored at least CLIP_FLOOR_SCORE_MIN fill up to it, marked
+# as below the bar. A long stream always has a few clips worth a look; dropped ones never.
+CLIP_FLOOR = 3
+CLIP_FLOOR_SCORE_MIN = 0.5
+# Batched drafting (D-080): candidates go to the LLM SELECT_BATCH_SIZE at a time, so each
+# keeps enough transcript in the prompt; each batch names at most SELECT_BATCH_PICKS drafts
+# and the best of all batches, by the checklist score, go on to the review.
+SELECT_BATCH_SIZE = 10
+SELECT_BATCH_PICKS = 4
 # Without a review round, this many extra clips are built so a clip the context engine
 # rejects can be replaced (D-050).
 SELECT_SPARES = 2

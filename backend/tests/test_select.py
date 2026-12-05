@@ -7,12 +7,15 @@ from app.config import AUTO_CLIP_MIN_S, CLIP_QUALITY_MIN, SPEECH_FLOOR
 from app.core.errors import AppError, ErrorCode
 from app.llm.schemas import LlmClip, SelectionAnswer, TitleAnswer, TitleText
 from app.pipeline.candidates import Candidate, SignalScores
+from app.pipeline.context.strategies import GENERIC
 from app.pipeline.select import (
+    BELOW_BAR,
     SELECTION_FILE_NAME,
     Evidence,
     SelectionClip,
     VideoFacts,
     all_words,
+    ask_drafts,
     build_selection,
     clean_hashtags,
     clean_title,
@@ -25,6 +28,7 @@ from app.pipeline.select import (
     select_more,
     truncate_words,
     with_context,
+    with_floor,
     write_titles,
 )
 from app.pipeline.sound import SoundEvents
@@ -333,8 +337,9 @@ def test_no_title_call_when_the_llm_wrote_every_clip() -> None:
     assert fake.title_calls == 0
 
 
-def test_quality_bar_keeps_only_clips_that_pass() -> None:
-    """D-071: up to N clips that pass; a clip under CLIP_QUALITY_MIN is dropped, never filled."""
+def test_quality_bar_keeps_clips_that_pass_and_fills_to_the_floor() -> None:
+    """D-071, D-081: clips that pass come first; under CLIP_FLOOR passing clips, the best
+    other clip scored at least CLIP_FLOOR_SCORE_MIN is added, marked below the bar."""
     answer = SelectionAnswer(
         clips=[
             llm(candidate_id=0, start=110.0, end=150.0, score=0.95, title="Great one"),
@@ -345,9 +350,9 @@ def test_quality_bar_keeps_only_clips_that_pass() -> None:
     )  # fmt: skip
     fake = FakeClient(answer)
     clips = run_select_clips(fake, count=5)
-    assert [c.title for c in clips] == ["Great one", "Just ok"]
-    assert [c.llm_score for c in clips] == [0.95, CLIP_QUALITY_MIN]
-    assert all(c.verdict == "no review" for c in clips)
+    assert [c.title for c in clips] == ["Great one", "Just ok", "Weak one"]
+    assert [c.llm_score for c in clips] == [0.95, CLIP_QUALITY_MIN, CLIP_QUALITY_MIN - 0.05]
+    assert [c.verdict for c in clips] == ["no review", "no review", BELOW_BAR]
     assert fake.title_calls == 0
 
 
@@ -432,3 +437,53 @@ def test_chosen_clips_are_at_least_the_auto_minimum() -> None:
     fake = FakeClient(SelectionAnswer(clips=[llm(start=110.0, end=122.0)]))
     [clip] = run_select_clips(fake, count=1)
     assert clip.end - clip.start >= AUTO_CLIP_MIN_S - 0.01
+
+
+class BatchClient:
+    """Answers each draft batch with one clip on its first candidate; the second batch's
+    answer is unusable."""
+
+    def __init__(self) -> None:
+        self.users: list[str] = []
+
+    def complete_json(self, system: str, user: str, schema: object, temperature: float) -> object:
+        self.users.append(user)
+        if len(self.users) == 2:
+            raise AppError(ErrorCode.LLM_BAD_RESPONSE, "garbled")
+        first = int(user.split("Candidate ", 1)[1].split(":", 1)[0])
+        return SelectionAnswer(clips=[llm(candidate_id=first)])
+
+
+def test_drafts_come_from_every_batch_of_candidates() -> None:
+    """D-080: 25 candidates are asked in 3 batches; ids stay those of the whole list, and a
+    batch with an unusable answer is skipped."""
+    many = [cand(10.0 + 30 * i) for i in range(25)]
+    fake = BatchClient()
+    prompts = prompt_candidates(many, transcript())
+    answer = ask_drafts(FACTS, prompts, 10, GENERIC, True, fake)  # type: ignore[arg-type]
+    assert len(fake.users) == 3
+    assert [c.candidate_id for c in answer.clips] == [0, 20]
+    assert "Candidate 19:" not in fake.users[0] and "Candidate 9:" in fake.users[0]
+
+
+def test_a_failure_in_every_batch_is_raised() -> None:
+    class Failing:
+        def complete_json(self, *args: object) -> object:
+            raise AppError(ErrorCode.LLM_BAD_RESPONSE, "garbled")
+
+    try:
+        ask_drafts(FACTS, prompt_candidates(CANDIDATES, None), 4, GENERIC, True, Failing())  # type: ignore[arg-type]
+    except AppError as error:
+        assert error.code is ErrorCode.LLM_BAD_RESPONSE
+    else:
+        raise AssertionError("expected LLM_BAD_RESPONSE")
+
+
+def test_floor_fills_only_with_good_enough_clips() -> None:
+    def score(x: float) -> float:
+        return x
+
+    assert with_floor([0.9], [0.9, 0.6, 0.3, 0.55], 5, score) == [0.9, 0.6, 0.55]
+    assert with_floor([0.9, 0.8, 0.75], [0.6], 5, score) == [0.9, 0.8, 0.75]
+    # Never more than the clips wanted.
+    assert with_floor([], [0.6, 0.55], 1, score) == [0.6]
