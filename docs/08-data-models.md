@@ -22,8 +22,10 @@ Pragmas on connect: `journal_mode=WAL`, `foreign_keys=ON`, `busy_timeout=5000`.
 ```
 settings(key TEXT PK, value_json TEXT)
 
-llm_credentials(id INT PK (always 1), provider, model, base_url, api_key_enc TEXT, saved_at)
-  api_key_enc: Fernet token; the encryption key is DATA_DIR/secret.key (DPAPI-wrapped on Windows) (D-053)
+llm_credentials(id INT PK, name, provider, model, base_url, api_key_enc TEXT, use_at_start INT, saved_at)
+  one row per saved key (D-084, migration 0008 added name and use_at_start); api_key_enc: Fernet token; the
+  encryption key is DATA_DIR/secret.key (DPAPI-wrapped on Windows) (D-053). use_at_start = 1 on at most one
+  row: the saved key used last, loaded at start. name '' means "show the provider's name".
 
 batches(id PK, created_at, status, title, style_json, last_activity_at)   (last_activity_at: D-055, set on create, More clips and Resume; history order)
   status: queued | running | paused | done | partial | failed | cancelled   (paused: D-049)
