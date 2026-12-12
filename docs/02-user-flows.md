@@ -23,9 +23,10 @@
 
 ## D. Configure API
 1. Open menu at bottom of sidebar → **Configure API**.
-2. Choose provider (dropdown) → paste key → click **Load models** → choose model (dropdown, with "custom model id" option) → **Test** → **Save for this session** or **Save** (D-053: stored encrypted with the model and used again on every start). Models can be pinned to the top of the dropdown.
-3. Key is kept in the browser session and in backend memory only. If the backend restarts, the frontend re-sends it automatically while the tab is open. Closing the tab forgets the key.
-4. If no key is configured when the user clicks Start on Home, show a clear message with a button to Configure API. Do not start.
+2. Optional name (e.g. "Personal") → choose provider (dropdown) → paste key → click **Load models** → choose model (dropdown, with "custom model id" option) → **Test** → **Save for this session** or **Save** (D-053: stored encrypted with the model). Models can be pinned to the top of the dropdown. The new key is added to **Your keys** and used right away; no other key is removed (D-084).
+3. **Your keys** lists every key (name, provider · model, Saved on this PC / This session only). **Use** switches to another key; **Delete** asks first, then deletes it (deleting the key in use leaves none in use). The saved key used last is loaded on every start.
+4. A key saved for this session is kept in the browser tab and in backend memory only. If the backend restarts, the tab puts its session keys back automatically while it is open (the one it was using stays in use). Closing the tab and stopping Kliprix forgets them.
+5. If no key is configured when the user clicks Start on Home, show a clear message with a button to Configure API. Do not start.
 
 ## E. Storage
 Settings → Storage shows disk used by downloads, exports, previews. Setting "Source videos after processing": **Ask / Delete / Keep**. If total data exceeds the warning size (default 10 GB, configurable), show a warning banner with a cleanup button.
