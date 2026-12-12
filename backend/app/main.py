@@ -88,12 +88,13 @@ def _parakeet_factory(config: AppConfig) -> ParakeetFactory:
 def _restore_saved_llm(
     session_factory: sessionmaker[Session], box: SecretBox, store: LlmSessionStore
 ) -> None:
-    """Use the LLM setup saved with "Save" (D-053), if any, from the first request on."""
+    """Use the saved key used last (D-053, D-084), if any, from the first request on."""
     with session_factory() as db:
-        saved = llm_credentials.load(db, box)
+        found = llm_credentials.load_at_start(db, box)
         db.commit()
-    if saved is not None:
-        store.set(saved)
+    if found is not None:
+        row_id, saved = found
+        store.set(saved, llm_credentials.key_id(row_id))
         logger.info("saved LLM setup loaded provider=%s model=%s", saved.provider, saved.model)
 
 
