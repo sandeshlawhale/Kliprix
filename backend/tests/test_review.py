@@ -40,6 +40,7 @@ from app.pipeline.select import (
     review_pool,
     run_select,
 )
+from app.pipeline.selection_trace import load_trace
 from app.pipeline.sound import SoundEvents
 from app.pipeline.transcribe import Segment, TranscriptFile, Word
 
@@ -239,6 +240,49 @@ def test_round_one_drafts_twice_as_many(tmp_path: Path) -> None:
         (0.9, "not mentioned by reviewer"),
         (0.5, BELOW_BAR),
     ]
+
+
+def test_the_trace_records_the_review_and_the_bar(tmp_path: Path) -> None:
+    """D-082: each draft's verdict and the quality bar's outcome are recorded, including the
+    draft the reviewer dropped."""
+    words = [Word(text=f"w{i}", start=float(i), end=float(i) + 0.8) for i in range(1500)]
+    transcript = TranscriptFile(
+        language="en", spans=[(0.0, 1500.0)],
+        segments=[Segment(start=0.0, end=1500.0, text="words", words=words)],
+    )  # fmt: skip
+    candidates = [
+        Candidate(peak_t=t + 25, start=t, end=t + 60, score=0.5, signals=SignalScores(audio=0.5))
+        for t in (100.0, 300.0, 500.0)
+    ]
+
+    class Llm:
+        def complete_json(
+            self, system: str, user: str, schema: object, *_a: Any, **_k: Any
+        ) -> object:
+            if schema is SelectionAnswer:
+                return SelectionAnswer(
+                    clips=[draft_answer(0, 0.9), draft_answer(1, 0.8), draft_answer(2, 0.4)]
+                )
+            if schema is ReviewAnswer:
+                return ReviewAnswer(clips=[ReviewClip(id=1, keep=False, problem="menus")])
+            return TitleAnswer(clips=[])
+
+    result = run_select(
+        tmp_path, FACTS, candidates, transcript, count=2, extended=False,
+        client=Llm(), reviewer=reviewer,  # type: ignore[arg-type]
+    )  # fmt: skip
+    [run] = load_trace(tmp_path).runs
+    assert run.origin == "first run"
+    assert [(d.score, d.note) for d in run.drafts] == [
+        (0.9, "prompt id 0"), (0.8, "prompt id 1"), (0.4, "prompt id 2"),
+    ]  # fmt: skip
+    assert len(run.pool) == 3
+    assert sorted(r.note for r in run.review) == [
+        "dropped by reviewer; not used",
+        "not mentioned by reviewer; not used",
+        "not mentioned by reviewer; passed the bar",
+    ]
+    assert [(c.start, c.end) for c in run.chosen] == [(c.start, c.end) for c in result.clips]
 
 
 def draft_answer(candidate: int, score: float) -> LlmClip:

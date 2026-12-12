@@ -90,6 +90,7 @@ from app.pipeline.review import ClipAnalysis
 from app.pipeline.review import describe as describe_analysis
 from app.pipeline.screen import ScreenFile, describe, window_shares
 from app.pipeline.screen_text import ScreenText, texts_between
+from app.pipeline.selection_trace import TraceClip, TraceRun, record_run
 from app.pipeline.sentences import (
     first_between,
     last_between,
@@ -787,6 +788,7 @@ def run_select(
     drafted = build_selection(
         answer, candidates, facts, transcript, pool_size(drafts, reviewer), extended
     ).clips
+    trace = trace_drafts(TraceRun(origin="first run"), answer, drafted)
     selection = SelectionFile(
         clips=finish(
             drafted,
@@ -798,9 +800,11 @@ def run_select(
             reviewer,
             strategy=strategy,
             widen=widen,
+            trace=trace,
         )
     )
     write_json_atomic(video_dir / SELECTION_FILE_NAME, selection)
+    record_run(video_dir, trace)
     return selection
 
 
@@ -816,10 +820,12 @@ def select_more(
     evidence: Evidence | None = None,
     reviewer: Reviewer | None = None,
     widen: Widen | None = None,
+    trace: TraceRun | None = None,
 ) -> list[SelectionClip]:
     """More clips for a video that has some (D-034): the same selection as `run_select`, but
     the prompt lists the clips already made, no new clip may overlap or come within the gap
-    of one, and nothing is cached (each round is a new choice).
+    of one, and nothing is cached (each round is a new choice). A `trace` is filled with what
+    the run did (D-082); the caller records it.
 
     Raises:
         AppError: LLM_AUTH_FAILED, LLM_RATE_LIMITED, or LLM_BAD_RESPONSE from the call.
@@ -837,8 +843,23 @@ def select_more(
     drafted = build_selection(
         answer, candidates, facts, transcript, pool_size(drafts, reviewer), extended, taken
     ).clips
+    if trace is not None:
+        trace_drafts(trace, answer, drafted)
     return finish(drafted, count, facts, transcript, seen, client, reviewer, taken,
-                  strategy=strategy, widen=widen)  # fmt: skip
+                  strategy=strategy, widen=widen, trace=trace)  # fmt: skip
+
+
+def trace_drafts(
+    trace: TraceRun, answer: SelectionAnswer, drafted: Sequence[SelectionClip]
+) -> TraceRun:
+    """Round 1 in the trace (D-082): what the LLM named and what was kept for the review."""
+    trace.drafts = [
+        TraceClip(start=c.start, end=c.end, score=c.score,
+                  note=f"prompt id {c.candidate_id}" if c.candidate_id is not None else "")
+        for c in answer.clips
+    ]  # fmt: skip
+    trace.pool = [TraceClip(start=c.start, end=c.end, score=c.score) for c in drafted]
+    return trace
 
 
 # ---------- round 2: the review (D-046) ----------
@@ -893,11 +914,13 @@ def finish(
     taken: Sequence[Window] = (),
     strategy: GameStrategy | None = None,
     widen: Widen | None = None,
+    trace: TraceRun | None = None,
 ) -> list[SelectionClip]:
     """The final clips: reviewed when there is a reviewer, gated by the quality bar
     (D-071: reviewer-dropped drafts and clips scored under CLIP_QUALITY_MIN never reach the
     engine), made coherent by the context engine (D-050), then the title step for any clip
-    still without LLM text. May return fewer than `count` clips, or none."""
+    still without LLM text. May return fewer than `count` clips, or none. A `trace` gets the
+    review's verdicts, the bar's outcome and the engine's clips (D-082)."""
     if not drafts:
         return []
     strategy = strategy or strategy_for(facts, evidence)
@@ -920,6 +943,12 @@ def finish(
             d.model_copy(update={"verdict": NO_REVIEW if d in passed else BELOW_BAR})
             for d in chosen_drafts
         ]
+        if trace is not None:
+            trace.review = [
+                TraceClip(start=d.start, end=d.end, score=llm_score(d),
+                          note=f"{NO_REVIEW}; {bar_outcome(d in passed, d in chosen_drafts)}")
+                for d in drafts
+            ]  # fmt: skip
         moments = [
             Moment(key=i, start=c.start, end=c.end, llm_score=c.score,
                    group=0 if c.from_llm and c.verdict == NO_REVIEW else 1,
@@ -932,6 +961,12 @@ def finish(
         usable = [e for e in reviewed if e.tier != DROPPED_TIER]
         good = [e for e in usable if passes(e.clip)]
         entries = with_floor(good, usable, count, lambda e: llm_score(e.clip))
+        if trace is not None:
+            trace.review = [
+                TraceClip(start=e.clip.start, end=e.clip.end, score=llm_score(e.clip),
+                          note=f"{VERDICTS[e.tier]}; {bar_outcome(e in good, e in entries)}")
+                for e in reviewed
+            ]  # fmt: skip
         pool = [
             entry.clip.model_copy(
                 update={"verdict": VERDICTS[entry.tier] if entry in good else BELOW_BAR}
@@ -944,6 +979,10 @@ def finish(
         ]
     chosen = engine.select(moments, count, taken, client, facts.title)
     clips = [_placed_clip(pool[item.moment.key], item) for item in chosen]
+    if trace is not None:
+        trace.chosen = [
+            TraceClip(start=c.start, end=c.end, score=c.score, note=c.verdict) for c in clips
+        ]
     logger.info(
         "context strategy=%s drafts=%s passed=%s kept=%s wanted=%s",
         strategy.name, len(drafts), len(pool), len(clips), count,
@@ -964,6 +1003,14 @@ VERDICTS = {
 
 
 BELOW_BAR = "below the quality bar (floor)"
+
+
+def bar_outcome(passed: bool, used: bool) -> str:
+    """The quality bar's outcome for one reviewed clip, in the trace's words (D-082)."""
+    if passed:
+        return "passed the bar"
+    return "used to reach the floor" if used else "not used"
+
 
 _Item = TypeVar("_Item")
 

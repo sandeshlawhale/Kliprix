@@ -31,6 +31,7 @@ from app.pipeline.select import (
     with_floor,
     write_titles,
 )
+from app.pipeline.selection_trace import SELECTION_TRACE_FILE_NAME, TraceRun, load_trace
 from app.pipeline.sound import SoundEvents
 from app.pipeline.transcribe import Segment, TranscriptFile, Word
 from app.sources.base import ChatMessage
@@ -396,6 +397,37 @@ def test_run_select_writes_and_caches(tmp_path: Path) -> None:
     )  # fmt: skip
     assert again == result
     assert fake.calls == 1
+    # D-082: one traced run; the cached second call adds none.
+    [run] = load_trace(tmp_path).runs
+    assert run.origin == "first run"
+    assert [(d.start, d.end, d.score) for d in run.drafts] == [(110.0, 150.0, 0.9)]
+    assert [r.note for r in run.review] == ["no review; passed the bar"]
+    assert [(c.start, c.end) for c in run.chosen] == [(c.start, c.end) for c in result.clips]
+
+
+def test_select_more_fills_the_trace_without_writing_it(tmp_path: Path) -> None:
+    """D-082: the bar's outcome per draft (passed, used to reach the floor, not used); the
+    caller records the run."""
+    answer = SelectionAnswer(
+        clips=[
+            llm(candidate_id=0, start=110.0, end=150.0, score=0.95),
+            llm(candidate_id=2, start=510.0, end=550.0, score=0.6),
+            llm(candidate_id=3, start=710.0, end=750.0, score=0.3),
+        ]
+    )
+    trace = TraceRun(origin="more clips")
+    clips = select_more(
+        FACTS, CANDIDATES, transcript(), [], count=5, extended=False,
+        client=FakeClient(answer), trace=trace,  # type: ignore[arg-type]
+    )  # fmt: skip
+    assert len(trace.drafts) == 3 and len(trace.pool) == 3
+    assert [(r.score, r.note) for r in trace.review] == [
+        (0.95, "no review; passed the bar"),
+        (0.6, "no review; used to reach the floor"),
+        (0.3, "no review; not used"),
+    ]
+    assert len(trace.chosen) == len(clips) == 2
+    assert not (tmp_path / SELECTION_TRACE_FILE_NAME).exists()
 
 
 def _sentences(*items: tuple[float, str]) -> list[Word]:

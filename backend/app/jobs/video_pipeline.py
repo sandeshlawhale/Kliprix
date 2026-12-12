@@ -59,6 +59,7 @@ from app.pipeline.select import (
     words_between,
     write_titles,
 )
+from app.pipeline.selection_trace import TraceRun, record_run
 from app.pipeline.signals import (
     SignalFile,
     estimate_lag,
@@ -383,6 +384,7 @@ class VideoPipeline:
         words: list[Word] = []
         if candidates:
             self._stage("select")
+            trace = TraceRun(origin="more clips")
             chosen = select_more(
                 VideoFacts(title, channel, duration), candidates, heard, taken,
                 count=count, extended=True, client=client,
@@ -390,10 +392,12 @@ class VideoPipeline:
                     analysis.screen, analysis.events, replay.items if replay else (),
                     self._screen_text(candidates, duration),
                 ),
+                trace=trace,
                 **self._review_tools(
                     duration, analysis.events, heard, settings, language, memory
                 ),
             )  # fmt: skip
+            record_run(self.ctx.video_dir(self.video_id), trace)
             words = all_words(transcript)
         self._stage("clips")
         self._finish_with_clips(
