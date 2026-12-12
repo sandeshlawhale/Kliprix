@@ -57,7 +57,8 @@ class SettingRow(Base):
 
 
 class LlmCredentialRow(Base):
-    """The one saved LLM setup (D-053). `api_key_enc` is Fernet-encrypted, never plain."""
+    """A saved LLM key (D-053, several since D-084). `api_key_enc` is Fernet-encrypted, never
+    plain. `use_at_start`: the saved key used last, loaded when the backend starts (one row)."""
 
     __tablename__ = "llm_credentials"
 
@@ -67,6 +68,8 @@ class LlmCredentialRow(Base):
     base_url: Mapped[str | None] = mapped_column(String)
     api_key_enc: Mapped[str] = mapped_column(Text)
     saved_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utc_now)
+    name: Mapped[str] = mapped_column(String, default="", server_default="")
+    use_at_start: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
 
 class BatchRow(Base):

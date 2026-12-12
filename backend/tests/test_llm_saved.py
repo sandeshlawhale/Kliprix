@@ -62,7 +62,10 @@ def test_saved_setup_survives_a_restart(client: TestClient, config: AppConfig) -
         assert store.get().api_key == KEY
 
 
-def test_saving_again_replaces_the_saved_setup(client: TestClient, config: AppConfig) -> None:
+def test_saving_again_adds_a_key_and_the_last_used_loads_at_start(
+    client: TestClient, config: AppConfig
+) -> None:
+    """D-084: a new saved key never replaces the old one; the one used last loads at start."""
     client.put("/api/llm/saved", json=BODY)
     client.put(
         "/api/llm/saved",
@@ -74,7 +77,10 @@ def test_saving_again_replaces_the_saved_setup(client: TestClient, config: AppCo
         },
     )
     rows = _db_rows(config)
-    assert [r[:3] for r in rows] == [("openai_compatible", "local-m", "http://127.0.0.1:1234/v1")]
+    assert [r[:3] for r in rows] == [
+        ("gemini", "gemini-x", None),
+        ("openai_compatible", "local-m", "http://127.0.0.1:1234/v1"),
+    ]
     client.close()
     with _restart(config) as again:
         session = again.app.state.llm_session.get()  # type: ignore[attr-defined]
