@@ -12,6 +12,9 @@ export type StyleOverridesUpdate = Schemas["StyleOverridesUpdate"];
 export type ProviderInfo = Schemas["ProviderInfo"];
 export type ProviderId = ProviderInfo["id"];
 export type SessionStatus = Schemas["SessionStatus"];
+export type LlmKey = Schemas["LlmKey"];
+export type LlmKeyKind = LlmKey["kind"];
+export type KeysResponse = Schemas["KeysResponse"];
 export type ModelEntry = Schemas["ModelEntry"];
 export type TestResponse = Schemas["TestResponse"];
 export type InspectResult = Schemas["InspectResult"];
@@ -116,13 +119,34 @@ function llmBody(config: LlmConfig): Record<string, unknown> {
 
 export const getProviders = () => request<ProviderInfo[]>("/llm/providers");
 export const getLlmSession = () => request<SessionStatus>("/llm/session");
-export const putLlmSession = (config: LlmConfig) =>
-  request<Schemas["SessionConfigured"]>("/llm/session", json("PUT", llmBody(config)));
-export const deleteLlmSession = () => request<void>("/llm/session", { method: "DELETE" });
-/** Saves provider, model and key (encrypted) in the backend's database (D-053). */
-export const putLlmSaved = (config: LlmConfig) =>
-  request<Schemas["SessionConfigured"]>("/llm/saved", json("PUT", llmBody(config)));
-export const deleteLlmSaved = () => request<void>("/llm/saved", { method: "DELETE" });
+
+/** How a key is added (D-084): saved (encrypted) or for this session; `id` only when a tab
+ * restores one of its session keys. */
+export interface NewKeyOptions {
+  kind: LlmKeyKind;
+  name?: string;
+  use?: boolean;
+  id?: string;
+}
+
+export const getLlmKeys = () => request<KeysResponse>("/llm/keys");
+/** Adds a key (never replacing one) and, unless `use` is false, uses it now. */
+export const addLlmKey = (config: LlmConfig, options: NewKeyOptions) =>
+  request<LlmKey>(
+    "/llm/keys",
+    json("POST", {
+      ...llmBody(config),
+      kind: options.kind,
+      name: options.name ?? "",
+      use: options.use ?? true,
+      ...(options.id ? { id: options.id } : {}),
+    }),
+  );
+/** Uses this key from now on (a saved one also loads at the next start). */
+export const selectLlmKey = (id: string) =>
+  request<LlmKey>(`/llm/keys/${encodeURIComponent(id)}/use`, { method: "POST" });
+export const deleteLlmKey = (id: string) =>
+  request<void>(`/llm/keys/${encodeURIComponent(id)}`, { method: "DELETE" });
 export const listModels = (provider: ProviderId, apiKey: string, baseUrl?: string | null) =>
   request<Schemas["ModelsResponse"]>(
     "/llm/models",

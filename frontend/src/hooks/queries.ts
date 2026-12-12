@@ -11,7 +11,7 @@ import {
 } from "@tanstack/react-query";
 
 import * as api from "@/lib/api";
-import { loadLlmConfig } from "@/lib/session";
+import { forgetTabKey, loadTabKeys } from "@/lib/session";
 
 export const keys = {
   system: ["system"] as const,
@@ -19,6 +19,7 @@ export const keys = {
   settings: ["settings"] as const,
   providers: ["providers"] as const,
   llmSession: ["llm-session"] as const,
+  llmKeys: ["llm-keys"] as const,
   storage: ["storage"] as const,
   batches: ["batches"] as const,
   batch: (id: string) => ["batch", id] as const,
@@ -38,24 +39,47 @@ export const useSettings = () => useQuery({ queryKey: keys.settings, queryFn: ap
 export const useProviders = () =>
   useQuery({ queryKey: keys.providers, queryFn: api.getProviders, staleTime: Infinity });
 
-/** The backend's LLM session; re-sends the tab's saved config if the backend restarted. */
+/** Puts this tab's session keys back after a backend restart (D-084), with their ids, and
+ * uses again the one the tab was using. A key another call already restored is skipped. */
+async function restoreTabKeys(): Promise<void> {
+  if (loadTabKeys().keys.length === 0) return;
+  const listed = new Set((await api.getLlmKeys()).keys.map((key) => key.id));
+  for (const { id } of loadTabKeys().keys) {
+    // Read again: the user may have deleted the key while the list was loading.
+    const tab = loadTabKeys();
+    const key = tab.keys.find((item) => item.id === id);
+    if (!key || listed.has(id)) continue;
+    try {
+      await api.addLlmKey(key, { kind: "session", name: key.name, id, use: id === tab.active });
+    } catch (error) {
+      if (!(error instanceof api.ApiError)) throw error;
+      // CONFLICT: another call put it back first. A key the backend refuses (for example a
+      // provider no longer offered) can never come back, so the tab forgets it.
+      if (error.code === "VALIDATION_ERROR") forgetTabKey(id);
+    }
+  }
+}
+
+/** The key in use (provider and model); restores the tab's session keys first. */
 export function useLlmSession() {
   return useQuery({
     queryKey: keys.llmSession,
     queryFn: async () => {
-      const status = await api.getLlmSession();
-      if (status.configured) return status;
-      const saved = loadLlmConfig();
-      if (!saved) return status;
-      const restored = await api.putLlmSession(saved);
-      return {
-        configured: true,
-        provider: restored.provider,
-        model: restored.model,
-        saved: restored.saved ?? null,
-      };
+      await restoreTabKeys();
+      return api.getLlmSession();
     },
     refetchInterval: 30_000,
+  });
+}
+
+/** Every key the user added and which one is in use (D-084). */
+export function useLlmKeys() {
+  return useQuery({
+    queryKey: keys.llmKeys,
+    queryFn: async () => {
+      await restoreTabKeys();
+      return api.getLlmKeys();
+    },
   });
 }
 

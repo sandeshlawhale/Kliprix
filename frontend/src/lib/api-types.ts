@@ -180,6 +180,79 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/llm/keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Keys
+         * @description Every key the user added, saved ones first, and which one is in use (D-084).
+         */
+        get: operations["get_keys_api_llm_keys_get"];
+        put?: never;
+        /**
+         * Post Key
+         * @description Add a key, saved (encrypted) or for this session only, and use it unless `use` is
+         *     false. Adding never removes another key.
+         *
+         *     Errors: VALIDATION_ERROR, CONFLICT (a session key with this `id` is already kept).
+         */
+        post: operations["post_key_api_llm_keys_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/llm/keys/{key_id}/use": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Use Key
+         * @description Use this key from now on. A saved key is also the one loaded at the next start.
+         *
+         *     Errors: NOT_FOUND when there is no such key, or a saved key cannot be read on this PC
+         *     any more (it is removed).
+         */
+        post: operations["use_key_api_llm_keys__key_id__use_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/llm/keys/{key_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete Key
+         * @description Delete a key: a saved key from the database, a session key from memory. Deleting the
+         *     key in use leaves no key in use.
+         *
+         *     Errors: NOT_FOUND when there is no such key.
+         */
+        delete: operations["delete_key_api_llm_keys__key_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/llm/session": {
         parameters: {
             query?: never;
@@ -189,12 +262,12 @@ export interface paths {
         };
         /**
          * Get Session
-         * @description The active provider and model, if any, and the saved setup.
+         * @description The key in use (provider and model), if any, and the saved key loaded at start.
          */
         get: operations["get_session_api_llm_session_get"];
         /**
          * Put Session
-         * @description Keep provider, model, and key in memory for this backend process.
+         * @description Add a key for this session only and use it (as `POST /api/llm/keys`, D-084).
          *
          *     Errors: VALIDATION_ERROR if the key or model is blank, or base_url is missing for
          *     `openai_compatible` / given for a provider that does not use it.
@@ -203,7 +276,7 @@ export interface paths {
         post?: never;
         /**
          * Delete Session
-         * @description Forget the session (and its key) in memory. A saved setup stays saved.
+         * @description Use no key and forget the session keys in memory. Saved keys stay saved.
          */
         delete: operations["delete_session_api_llm_session_delete"];
         options?: never;
@@ -221,16 +294,17 @@ export interface paths {
         get?: never;
         /**
          * Put Saved
-         * @description Save provider, model, and key (encrypted) in the database, and use them now.
+         * @description Save another key (encrypted) and use it now (as `POST /api/llm/keys`, D-084).
          *
-         *     The saved setup is loaded again when the backend starts (D-053).
+         *     It is loaded again when the backend starts (D-053).
          *     Errors: VALIDATION_ERROR as for `PUT /api/llm/session`.
          */
         put: operations["put_saved_api_llm_saved_put"];
         post?: never;
         /**
          * Delete Saved
-         * @description Delete the saved setup from the database. The current session keeps running.
+         * @description Delete every saved key. A saved key in use stays in use for this run, as a session
+         *     key (D-053: the current session keeps running).
          */
         delete: operations["delete_saved_api_llm_saved_delete"];
         options?: never;
@@ -674,6 +748,40 @@ export interface components {
             /** Queued */
             queued: boolean;
         };
+        /** AddKeyRequest */
+        AddKeyRequest: {
+            /**
+             * Provider
+             * @enum {string}
+             */
+            provider: "gemini" | "anthropic" | "openai" | "openrouter" | "openai_compatible";
+            /** Model */
+            model: string;
+            /**
+             * Api Key
+             * Format: password
+             */
+            api_key: string;
+            /** Base Url */
+            base_url?: string | null;
+            /**
+             * Name
+             * @default
+             */
+            name: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "saved" | "session";
+            /**
+             * Use
+             * @default true
+             */
+            use: boolean;
+            /** Id */
+            id?: string | null;
+        };
         /** Batch */
         Batch: {
             /** Id */
@@ -750,7 +858,7 @@ export interface components {
              * Key
              * @enum {string}
              */
-            key: "download" | "chat" | "signals" | "candidates" | "transcribe" | "select" | "edit";
+            key: "download" | "chat" | "signals" | "transcribe" | "candidates" | "select" | "edit";
             /** Label */
             label: string;
             /**
@@ -1071,6 +1179,13 @@ export interface components {
             video?: components["schemas"]["VideoMeta"] | null;
             error?: components["schemas"]["ErrorBody"] | null;
         };
+        /** KeysResponse */
+        KeysResponse: {
+            /** Keys */
+            keys: components["schemas"]["LlmKey"][];
+            /** In Use */
+            in_use?: string | null;
+        };
         /**
          * LiveBase
          * @description The editor's live preview (D-057): `media/base` shows the clip's current layout
@@ -1086,6 +1201,32 @@ export interface components {
             show_title: boolean;
             /** Version */
             version: string;
+        };
+        /**
+         * LlmKey
+         * @description One key the user added (D-084). Never the key itself, nor any part of it.
+         */
+        LlmKey: {
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /**
+             * Provider
+             * @enum {string}
+             */
+            provider: "gemini" | "anthropic" | "openai" | "openrouter" | "openai_compatible";
+            /** Model */
+            model: string;
+            /** Base Url */
+            base_url: string | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "saved" | "session";
+            /** In Use */
+            in_use: boolean;
         };
         /** Metadata */
         Metadata: {
@@ -1692,6 +1833,128 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["TestResponse"];
                 };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_keys_api_llm_keys_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KeysResponse"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    post_key_api_llm_keys_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AddKeyRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LlmKey"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    use_key_api_llm_keys__key_id__use_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                key_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LlmKey"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_key_api_llm_keys__key_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                key_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Error */
             default: {

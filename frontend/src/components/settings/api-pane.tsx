@@ -2,13 +2,24 @@
 
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { CheckCircle2, CircleDashed, Loader2, Pin, PinOff, RefreshCw } from "lucide-react";
+import { CheckCircle2, CircleDashed, Loader2, Pin, PinOff, RefreshCw, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { Controller, useForm, useWatch } from "react-hook-form";
 import { toast } from "sonner";
 import { z } from "zod";
 
 import { SettingGroup, SettingRow } from "@/components/settings/setting-row";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -21,28 +32,32 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { keys, useLlmSession, useProviders } from "@/hooks/queries";
+import { keys, useLlmKeys, useLlmSession, useProviders } from "@/hooks/queries";
 import {
-  deleteLlmSaved,
-  deleteLlmSession,
+  addLlmKey,
+  ApiError,
+  deleteLlmKey,
   errorMessage,
   listModels,
-  putLlmSaved,
-  putLlmSession,
+  selectLlmKey,
   testLlm,
   type LlmConfig,
+  type LlmKey,
+  type LlmKeyKind,
   type ModelEntry,
   type ProviderId,
 } from "@/lib/api";
 import { loadPins, splitPinned, togglePin } from "@/lib/model-pins";
-import { clearLlmConfig, saveLlmConfig } from "@/lib/session";
+import { forgetTabKey, rememberTabKey, setTabActive } from "@/lib/session";
 
 const MANUAL = "__manual__";
 const PROVIDER_IDS = ["gemini", "anthropic", "openai", "openrouter", "openai_compatible"] as const;
 const FIELD = "w-64";
+const NAME_MAX = 40;
 
 const schema = z
   .object({
+    name: z.string().trim().max(NAME_MAX, `Use at most ${NAME_MAX} characters.`),
     provider: z.enum(PROVIDER_IDS),
     base_url: z.string().trim(),
     api_key: z.string().trim().min(1, "Paste your API key."),
@@ -129,16 +144,67 @@ function FieldError({ message }: { message?: string }) {
   );
 }
 
-/** Provider, key and model for the user's own LLM (D-053, compact layout D-067). */
+/** Asks before a key is deleted: a saved key must be pasted again to come back. */
+function DeleteKeyDialog({
+  target,
+  open,
+  pending,
+  onConfirm,
+  onClose,
+}: {
+  // Kept after closing so the text does not change while the dialog fades out.
+  target: LlmKey | null;
+  open: boolean;
+  pending: boolean;
+  onConfirm: (key: LlmKey) => void;
+  onClose: () => void;
+}) {
+  return (
+    <AlertDialog open={open} onOpenChange={(next) => !next && onClose()}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Delete this key?</AlertDialogTitle>
+          <AlertDialogDescription>
+            “{target?.name}”{" "}
+            {target?.kind === "saved"
+              ? "is removed from this PC. To use it again, paste the key again."
+              : "is forgotten now instead of when Kliprix stops."}
+            {target?.in_use && " It's the key in use, so no key is used until you choose another."}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>Cancel</AlertDialogCancel>
+          <AlertDialogAction
+            variant="destructive"
+            disabled={pending}
+            onClick={(event) => {
+              event.preventDefault();
+              if (target) onConfirm(target);
+            }}
+          >
+            {pending ? "Deleting…" : "Delete"}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
+
+/** Provider, key and model for the user's own LLM (D-053, compact layout D-067); several keys
+ * and the one in use (D-084). */
 export function ApiPane() {
   const client = useQueryClient();
   const providers = useProviders();
   const session = useLlmSession();
+  const keyList = useLlmKeys();
   const [models, setModels] = useState<ModelEntry[] | null>(null);
   const [pins, setPins] = useState<string[]>([]);
+  const [deleting, setDeleting] = useState<LlmKey | null>(null);
+  const [confirmOpen, setConfirmOpen] = useState(false);
   const form = useForm<FormValues>({
     resolver: zodResolver(schema),
     defaultValues: {
+      name: "",
       provider: "gemini",
       base_url: "",
       api_key: "",
@@ -167,46 +233,64 @@ export function ApiPane() {
     },
   });
   const test = useMutation({ mutationFn: (values: FormValues) => testLlm(toConfig(values)) });
-  const save = useMutation({
-    mutationFn: async (values: FormValues) => {
+  const refresh = () => {
+    void client.invalidateQueries({ queryKey: keys.llmKeys });
+    void client.invalidateQueries({ queryKey: keys.llmSession });
+  };
+  // Adding a key never removes another one, and the new key is used right away (D-084).
+  // "Save for this session": backend memory plus this tab; "Save": encrypted on this PC.
+  const add = useMutation({
+    mutationFn: async ({ values, kind }: { values: FormValues; kind: LlmKeyKind }) => {
       const config = toConfig(values);
-      await putLlmSession(config);
-      return config;
+      const id = kind === "session" ? crypto.randomUUID() : undefined;
+      const added = await addLlmKey(config, { kind, name: values.name, id });
+      return { added, config };
     },
-    onSuccess: (config) => {
-      saveLlmConfig(config);
-      void client.invalidateQueries({ queryKey: keys.llmSession });
+    onSuccess: ({ added, config }) => {
+      if (added.kind === "session") {
+        rememberTabKey({ ...config, id: added.id, name: added.name }, true);
+      } else {
+        setTabActive(null);
+      }
+      refresh();
       form.setValue("api_key", "");
-      toast.success("Saved for this session");
+      form.setValue("name", "");
+      toast.success(
+        added.kind === "saved"
+          ? `“${added.name}” saved on this PC and in use`
+          : `“${added.name}” added for this session and in use`,
+      );
     },
     onError: (error) => toast.error(errorMessage(error)),
   });
-  // "Save": provider, model and key stored encrypted in the backend's database (D-053).
-  const store = useMutation({
-    mutationFn: (values: FormValues) => putLlmSaved(toConfig(values)),
-    onSuccess: () => {
-      // The backend loads it again on every start; the tab copy is not needed.
-      clearLlmConfig();
-      void client.invalidateQueries({ queryKey: keys.llmSession });
-      form.setValue("api_key", "");
-      toast.success("Saved on this PC");
+  const select = useMutation({
+    mutationFn: (key: LlmKey) => selectLlmKey(key.id),
+    onSuccess: (key) => {
+      setTabActive(key.kind === "session" ? key.id : null);
+      refresh();
+      toast.success(`Using “${key.name}”`);
     },
-    onError: (error) => toast.error(errorMessage(error)),
-  });
-  const clear = useMutation({
-    mutationFn: deleteLlmSession,
-    onSuccess: () => {
-      clearLlmConfig();
-      void client.invalidateQueries({ queryKey: keys.llmSession });
-      toast.success("Session cleared");
+    onError: (error) => {
+      toast.error(errorMessage(error));
+      refresh();
     },
-    onError: (error) => toast.error(errorMessage(error)),
   });
-  const forget = useMutation({
-    mutationFn: deleteLlmSaved,
-    onSuccess: () => {
-      void client.invalidateQueries({ queryKey: keys.llmSession });
-      toast.success("Saved key deleted");
+  const remove = useMutation({
+    mutationFn: async (key: LlmKey) => {
+      // Forget it in this tab first, so a restore running meanwhile cannot add it back.
+      if (key.kind === "session") forgetTabKey(key.id);
+      try {
+        await deleteLlmKey(key.id);
+      } catch (error) {
+        // Already gone (for example after a restart): forgetting it here is enough.
+        if (!(error instanceof ApiError && error.code === "NOT_FOUND")) throw error;
+      }
+      return key;
+    },
+    onSuccess: (key) => {
+      setConfirmOpen(false);
+      refresh();
+      toast.success(`“${key.name}” deleted`);
     },
     onError: (error) => toast.error(errorMessage(error)),
   });
@@ -214,17 +298,28 @@ export function ApiPane() {
   const pinToggle = (modelId: string) => setPins(togglePin(provider, modelId));
   const { pinned, others } = splitPinned(models ?? [], pins);
   const choicePinned = pins.includes(modelChoice);
-  const saving = save.isPending || store.isPending;
+  const adding = add.isPending;
   const errors = form.formState.errors;
   const providerLabel = (id: ProviderId | null | undefined) =>
     providers.data?.find((item) => item.id === id)?.label ?? id ?? "";
+  // The provider's name only when the key's own name is something else.
+  const keyHint = (key: LlmKey) => (
+    <>
+      {key.name !== providerLabel(key.provider) && `${providerLabel(key.provider)} · `}
+      <span className="font-mono">{key.model}</span>
+      {key.kind === "saved" ? " · Saved on this PC" : " · This session only"}
+    </>
+  );
   const status = session.data;
+  const savedKeys = keyList.data?.keys ?? [];
+  const inUse = savedKeys.find((key) => key.in_use) ?? null;
   const manual = modelChoice === MANUAL || (models !== null && models.length === 0);
 
   return (
     <div className="flex flex-col gap-6">
       <p className="text-muted-foreground text-sm">
-        Your own AI model picks the moments and writes the titles.
+        Your own AI model picks the moments and writes the titles. Add as many keys as you like and
+        choose the one to use.
       </p>
 
       <SettingGroup title="Status">
@@ -243,43 +338,95 @@ export function ApiPane() {
             session.isError ? (
               <span className="text-destructive">{errorMessage(session.error)}</span>
             ) : status?.configured ? (
-              <>
-                {providerLabel(status.provider)} · <span className="font-mono">{status.model}</span>
-                {status.saved && " · saved on this PC"}
-              </>
+              inUse ? (
+                <>
+                  Using {inUse.name} · {keyHint(inUse)}
+                </>
+              ) : (
+                <>
+                  {providerLabel(status.provider)} ·{" "}
+                  <span className="font-mono">{status.model}</span>
+                </>
+              )
+            ) : savedKeys.length > 0 ? (
+              "Choose a key to use below."
             ) : undefined
           }
-        >
-          {status?.configured && (
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => clear.mutate()}
-              disabled={clear.isPending}
+        />
+      </SettingGroup>
+
+      <SettingGroup title="Your keys">
+        {keyList.isPending ? (
+          <p className="text-muted-foreground py-3 text-sm">Loading…</p>
+        ) : keyList.isError ? (
+          <p className="text-destructive py-3 text-sm" role="alert">
+            {errorMessage(keyList.error)}
+          </p>
+        ) : savedKeys.length === 0 ? (
+          <p className="text-muted-foreground py-3 text-sm">No keys yet. Add one below.</p>
+        ) : (
+          savedKeys.map((key) => (
+            <SettingRow
+              key={key.id}
+              label={
+                <span className="flex min-w-0 items-center gap-2">
+                  <span className="truncate">{key.name}</span>
+                  {key.in_use && (
+                    <Badge variant="secondary">
+                      <CheckCircle2 className="text-emerald-500" aria-hidden />
+                      In use
+                    </Badge>
+                  )}
+                </span>
+              }
+              hint={keyHint(key)}
             >
-              Clear session
-            </Button>
-          )}
-          {status?.saved && (
-            <Button
-              variant="ghost"
-              size="sm"
-              className="text-destructive hover:text-destructive"
-              onClick={() => forget.mutate()}
-              disabled={forget.isPending}
-            >
-              Delete saved key
-            </Button>
-          )}
-        </SettingRow>
+              {!key.in_use && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={select.isPending}
+                  onClick={() => select.mutate(key)}
+                >
+                  Use
+                </Button>
+              )}
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label={`Delete ${key.name}`}
+                title="Delete"
+                className="text-muted-foreground hover:text-destructive"
+                onClick={() => {
+                  setDeleting(key);
+                  setConfirmOpen(true);
+                }}
+              >
+                <Trash2 aria-hidden />
+              </Button>
+            </SettingRow>
+          ))
+        )}
       </SettingGroup>
 
       <form
         className="flex flex-col gap-6"
-        onSubmit={form.handleSubmit((values) => save.mutate(values))}
+        onSubmit={form.handleSubmit((values) => add.mutate({ values, kind: "session" }))}
         noValidate
       >
-        <SettingGroup title="Connection">
+        <SettingGroup title="Add a key">
+          <SettingRow label="Name" htmlFor="key_name" hint="Optional, to tell your keys apart">
+            <Input
+              id="key_name"
+              autoComplete="off"
+              placeholder="e.g. Personal"
+              maxLength={NAME_MAX}
+              className={FIELD}
+              {...form.register("name")}
+            />
+          </SettingRow>
+          <FieldError message={errors.name?.message} />
+
           <SettingRow label="Provider" htmlFor="provider">
             <Controller
               control={form.control}
@@ -460,23 +607,35 @@ export function ApiPane() {
           <Button
             type="submit"
             variant="outline"
-            disabled={saving}
+            disabled={adding}
             title="Kept in memory until Kliprix stops"
           >
-            {save.isPending && <Loader2 className="animate-spin" aria-hidden />}
+            {adding && add.variables?.kind === "session" && (
+              <Loader2 className="animate-spin" aria-hidden />
+            )}
             Save for this session
           </Button>
           <Button
             type="button"
-            disabled={saving}
+            disabled={adding}
             title="Stored encrypted on this PC"
-            onClick={form.handleSubmit((values) => store.mutate(values))}
+            onClick={form.handleSubmit((values) => add.mutate({ values, kind: "saved" }))}
           >
-            {store.isPending && <Loader2 className="animate-spin" aria-hidden />}
+            {adding && add.variables?.kind === "saved" && (
+              <Loader2 className="animate-spin" aria-hidden />
+            )}
             Save
           </Button>
         </div>
       </form>
+
+      <DeleteKeyDialog
+        target={deleting}
+        open={confirmOpen}
+        pending={remove.isPending}
+        onConfirm={(key) => remove.mutate(key)}
+        onClose={() => setConfirmOpen(false)}
+      />
     </div>
   );
 }
