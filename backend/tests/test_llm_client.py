@@ -11,15 +11,23 @@ from app.core.errors import AppError, ErrorCode
 from app.llm.client import LlmClient, classify_error, extract_json, litellm_model
 from app.llm.prompts import (
     NO_SPEECH,
+    CriticClip,
     PromptCandidate,
     TitleClip,
+    critic_system,
+    critic_user,
     select_system,
     select_user,
     title_system,
     title_user,
     transliterate_user,
 )
-from app.llm.schemas import SelectionAnswer, TitleAnswer, TransliterationAnswer
+from app.llm.schemas import (
+    CritiqueAnswer,
+    SelectionAnswer,
+    TitleAnswer,
+    TransliterationAnswer,
+)
 from app.llm.session import LlmSession
 from app.llm.transliterate import transliterate_words
 
@@ -281,3 +289,25 @@ def test_title_prompt_and_sample_output() -> None:
     assert "Clip 2: 10.0-40.0 s" in user and "[00:11] hello" in user and "Sounds: 00:12" in user
     answer = TitleAnswer.model_validate_json('{"clips":[{"id":2,"title":"Look at that","x":1}]}')
     assert answer.clips[0].title == "Look at that"
+
+
+def test_final_check_prompt_and_sample_output() -> None:
+    """D-083: critic prompt v2 asks for strict setup/payoff answers; the schema reads them,
+    and a missing answer means not judged."""
+    system = critic_system("")
+    assert '"setup_ok": bool' in system and '"payoff_ok": bool' in system
+    assert "BEFORE THE CLIP" in system and "{game_rule}" not in system
+    assert '{"clips": [{"id": int' in system
+    view = 'BEFORE THE CLIP (the viewer does not see this):\nU1 [1.0-2.0 s] "aim"'
+    clip = CriticClip(3, 4693.2, 4720.3, "setup -> moment", [], view, 27.0)
+    user = critic_user("A video", [clip])
+    assert "Clip 3: 4693.2-4720.3 s (78:13-78:40, plays 27 s)" in user
+    assert "none found by the rules" in user and "<clip>\n" + view in user
+    answer = CritiqueAnswer.model_validate_json(
+        '{"clips":[{"id":3,"setup_ok":false,"payoff_ok":true,"worth_sharing":true,'
+        '"issues":["opens on the reaction"],"repairs":[{"action":"expand_start_to","ref":"U1"}]},'
+        '{"id":4}]}'
+    )
+    first, second = answer.clips
+    assert (first.setup_ok, first.payoff_ok, first.repairs[0].ref) == (False, True, "U1")
+    assert (second.setup_ok, second.payoff_ok, second.worth_sharing) == (None, None, True)

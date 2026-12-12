@@ -78,6 +78,7 @@ def test_each_stage_says_what_it_did_with_the_moment() -> None:
         ("last run", False),
         ("LLM draft", True),
         ("to the engine", False),
+        ("final check", None),
         ("in a clip", False),
     ]
     assert "candidate 3 (0:01:30-0:02:30)" in results[0].text
@@ -103,12 +104,25 @@ def test_a_draft_sent_on_counts_even_beside_a_dropped_one() -> None:
     assert "more clips" in result.text and "dropped" not in result.text
 
 
+def test_the_final_check_stage_counts_only_passed_clips() -> None:
+    checked = [
+        Window(100, 140, "first run: dropped: setup outside the clip"),
+        Window(300, 340, "first run: passed after moving to the setup"),
+    ]
+    stages = _stages(checked=checked)
+    [dropped] = [r for r in stage_results(Moment(120, 120), stages) if r.name == "final check"]
+    [passed] = [r for r in stage_results(Moment(320, 320), stages) if r.name == "final check"]
+    assert dropped.caught is False and "setup outside" in dropped.text
+    assert passed.caught is True and "after moving to the setup" in passed.text
+
+
 def test_a_stage_without_a_record_is_not_counted() -> None:
     stages = _stages(drafts=None, review=None, missing={"LLM draft": "no trace"})
     rows = [stage_results(Moment(t, t), stages) for t in (120.0, 500.0)]
     assert rows[0][2].caught is None and rows[0][2].text == "no trace"
     assert summary(rows) == (
-        "finder now 1/2, last run 0/2, LLM draft -, to the engine -, in a clip 0/2 (whole 0)"
+        "finder now 1/2, last run 0/2, LLM draft -, to the engine -, final check -, "
+        "in a clip 0/2 (whole 0)"
     )
 
 
@@ -166,6 +180,6 @@ def test_file_then_check(
     assert "whole moment: clip #1" in out
     assert (
         "All checked moments (2): finder now -, last run 2/2, LLM draft 1/2, "
-        "to the engine 1/2, in a clip 1/2 (whole 1)"
+        "to the engine 1/2, final check -, in a clip 1/2 (whole 1)"
     ) in out
     assert check_moments.main(["check", "zzzz"]) == 1

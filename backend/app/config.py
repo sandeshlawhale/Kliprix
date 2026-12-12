@@ -571,10 +571,20 @@ CLIP_SCORE_MIN = 0.25
 # judged it, else round 1's) is at least this. The clip count is a maximum: fewer clips pass
 # rather than placeholders. Tune with `python -m app.cli.rate_clips`.
 CLIP_QUALITY_MIN = 0.7
-# Clip critic (D-050): one extra LLM call, only for clips the rules could not judge (payoff
-# unverified, dangling end), at most CRITIC_MAX_CLIPS clips per video.
+# Final check (D-083, replaces D-050's critic of flagged clips only): every chosen clip is
+# judged as a stranger would see it, CRITIC_MAX_CLIPS clips per call. A clip whose setup or
+# payoff lies outside it gets its edges moved there, or is dropped and the next clip is
+# checked in its place, for at most CRITIC_ROUNDS calls per selection.
 CRITIC_ENABLED = True
-CRITIC_MAX_CLIPS = 4
+CRITIC_MAX_CLIPS = 5
+CRITIC_ROUNDS = 3
+# A requested edge counts as reached when the repaired edge lands within this of it.
+CRITIC_EDGE_SLACK_S = 2.0
+# What the final check shows around a clip: the last CRITIC_BEFORE_LINES lines before it,
+# at most CRITIC_CLIP_LINES inside it and the first CRITIC_AFTER_LINES after it (per kind).
+CRITIC_BEFORE_LINES = 25
+CRITIC_CLIP_LINES = 60
+CRITIC_AFTER_LINES = 15
 # Quality floor (D-081): when fewer than CLIP_FLOOR clips pass the bar, the best clips the
 # reviewer did not drop and that scored at least CLIP_FLOOR_SCORE_MIN fill up to it, marked
 # as below the bar. A long stream always has a few clips worth a look; dropped ones never.

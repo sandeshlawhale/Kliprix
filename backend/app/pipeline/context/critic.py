@@ -1,9 +1,11 @@
-"""The clip critic (D-050): one LLM call for the clips the rules could not judge.
+"""The final check (D-083, was the D-050 clip critic): one LLM call judges the chosen clips as
+a stranger scrolling Shorts would see them.
 
-Only clips with a soft defect (payoff not verified, ending on a question or mid-thought) are
-sent, at most CRITIC_MAX_CLIPS. The critic returns structured issues and edge moves by id;
-every move goes through the same repair and validation as the rules, so the critic can never
-bypass the boundary checks or set free timestamps. A failed call changes nothing.
+Each clip is shown with what comes before it, in it and after it. The answer says, strictly,
+whether the setup and the payoff are inside the clip and whether it is worth sharing, and may
+move an edge to a listed id; every move goes through the same repair and validation as the
+rules, so the check can never bypass the boundary checks or set free timestamps. A failed
+call changes nothing.
 """
 
 from __future__ import annotations
@@ -15,13 +17,27 @@ from dataclasses import dataclass
 from app.config import LLM_SELECT_TEMPERATURE
 from app.core.errors import AppError
 from app.llm.client import LlmClient
-from app.llm.prompts import CriticClip, critic_system, critic_user
+from app.llm.prompts import CriticClip, critic_budget, critic_system, critic_user
 from app.llm.schemas import CritiqueAnswer, CritiqueClip
-from app.pipeline.context.timeline import ClipContext, describe_context
+from app.pipeline.context.timeline import ClipContext, describe_for_check
+from app.pipeline.parts import Part, total
 
 logger = logging.getLogger(__name__)
 
 EDGE_ACTIONS = ("expand_start_to", "trim_start_to", "extend_end_to", "trim_end_to")
+
+
+@dataclass(frozen=True)
+class CheckClip:
+    """One clip for the check: its id, span, played parts, kind of moment, rule findings."""
+
+    id: int
+    start: float
+    end: float
+    parts: tuple[Part, ...]
+    shape: str
+    problems: list[str]
+    ctx: ClipContext
 
 
 @dataclass(frozen=True)
@@ -32,6 +48,9 @@ class Verdict:
     # (new start or None, new end or None) from the id-based repairs.
     start: float | None
     end: float | None
+    # D-083: None when the answer did not judge them.
+    setup_ok: bool | None = None
+    payoff_ok: bool | None = None
 
 
 def edges_from_repairs(
@@ -68,20 +87,20 @@ def edges_from_repairs(
 
 
 def critique(
-    client: LlmClient,
-    title: str,
-    guidance: str,
-    clips: Sequence[tuple[int, float, float, str, list[str], ClipContext]],
+    client: LlmClient, title: str, guidance: str, clips: Sequence[CheckClip]
 ) -> dict[int, Verdict]:
-    """Verdicts by clip id for (id, start, end, moment shape, rule findings, context)."""
+    """Verdicts by clip id; {} when the call fails."""
     if not clips:
         return {}
+    budget = critic_budget(len(clips))
     items = [
         CriticClip(
-            id=i, start=s, end=e, moment=shape, problems=problems, context=describe_context(ctx)
+            id=c.id, start=c.start, end=c.end, moment=c.shape, problems=c.problems,
+            context=describe_for_check(c.ctx, c.start, c.end, c.parts, budget),
+            plays_s=total(c.parts) if c.parts else 0.0,
         )
-        for i, s, e, shape, problems, ctx in clips
-    ]
+        for c in clips
+    ]  # fmt: skip
     try:
         answer = client.complete_json(
             critic_system(guidance),
@@ -94,19 +113,21 @@ def critique(
         return {}
     if not isinstance(answer, CritiqueAnswer):
         return {}
-    by_id = {i: (s, e, ctx) for i, s, e, _, _, ctx in clips}
+    by_id = {c.id: c for c in clips}
     verdicts: dict[int, Verdict] = {}
     for clip in answer.clips:
         if clip.id not in by_id or clip.id in verdicts:
             continue
-        start, end, ctx = by_id[clip.id]
-        new_start, new_end = edges_from_repairs(clip, ctx, start, end)
+        item = by_id[clip.id]
+        new_start, new_end = edges_from_repairs(clip, item.ctx, item.start, item.end)
         verdicts[clip.id] = Verdict(
             worth_sharing=clip.worth_sharing,
             valid=clip.valid,
             issues=[issue.strip()[:80] for issue in clip.issues if issue.strip()][:5],
             start=new_start,
             end=new_end,
+            setup_ok=clip.setup_ok,
+            payoff_ok=clip.payoff_ok,
         )
     logger.info("critic clips=%s answered=%s", len(clips), len(verdicts))
     return verdicts

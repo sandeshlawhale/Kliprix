@@ -19,7 +19,8 @@ from app.pipeline.candidates import Candidate, SignalScores
 from app.pipeline.context.boundaries import Limits
 from app.pipeline.context.engine import ContextEngine, Moment
 from app.pipeline.context.quality import Defect
-from app.pipeline.context.strategies import VALORANT
+from app.pipeline.context.strategies import GENERIC, VALORANT
+from app.pipeline.context.timeline import describe_for_check
 from app.pipeline.review import ClipAnalysis, build_rows, zone_of
 from app.pipeline.screen_text import ScreenText
 from app.pipeline.select import VideoFacts, select_more
@@ -110,7 +111,9 @@ def test_the_critic_can_drop_a_clip_that_is_not_worth_sharing() -> None:
     assert [p.moment.key for p in chosen] == [1]
 
 
-def test_a_failed_critic_changes_nothing_and_clean_clips_skip_it() -> None:
+def test_a_failed_check_changes_nothing_and_clean_clips_are_checked_too() -> None:
+    """D-083: every chosen clip goes to the final check, not only flagged ones; a failed
+    call keeps the clips as they are."""
     engine = clutch_engine()
     moment = Moment(key=0, start=100.0, end=118.0, llm_score=0.8, limits=LIMITS,
                     moment_type="clutch")  # fmt: skip
@@ -120,8 +123,128 @@ def test_a_failed_critic_changes_nothing_and_clean_clips_skip_it() -> None:
     quiet = CriticLlm()
     funny = Moment(key=0, start=100.0, end=118.0, llm_score=0.8, limits=LIMITS,
                    moment_type="funny")  # fmt: skip
-    engine.select([funny], 1, client=quiet)  # type: ignore[arg-type]
-    assert quiet.users == []
+    assert len(engine.select([funny], 1, client=quiet)) == 1  # type: ignore[arg-type]
+    assert len(quiet.users) == 1
+    assert engine.final_checks[-1].note == "not judged (no answer), kept"
+
+
+# ---------- the final check (D-083) ----------
+
+
+def tiger_engine() -> ContextEngine:
+    """GTA-like talk: the plan, the shot, then the reaction the LLM picked."""
+    words = speech(
+        (100.0, "okay we hunt the tiger quietly now"),
+        (106.0, "aim for the head and take the shot"),
+        (112.0, "oh no I ruined it"),
+        (116.0, "the tiger is gone what was that noise"),
+        (122.0, "that was the worst hunt ever"),
+    )
+    return ContextEngine(GENERIC, words, 600.0)
+
+
+def verdict(clip_id: int, **fields: Any) -> CritiqueClip:
+    return CritiqueClip.model_validate({"id": clip_id, **fields})
+
+
+def test_a_clip_opening_on_the_reaction_moves_back_to_the_setup() -> None:
+    engine = tiger_engine()
+    plan = engine.utterances.utterances[0]
+    answer = CritiqueAnswer(clips=[verdict(
+        0, setup_ok=False, payoff_ok=True, issues=["opens on the reaction"],
+        repairs=[{"action": "expand_start_to", "ref": plan.id}],
+    )])  # fmt: skip
+    llm = CriticLlm(answer)
+    moment = Moment(key=0, start=112.0, end=126.0, llm_score=0.9, limits=LIMITS,
+                    moment_type="funny")  # fmt: skip
+    [placed] = engine.select([moment], 1, client=llm)  # type: ignore[arg-type]
+    assert placed.start <= plan.start + 0.5
+    assert engine.final_checks[-1].note == "passed after moving to the setup"
+    # The check saw what came before, in and after the clip, apart.
+    user = llm.users[0]
+    assert user.index("BEFORE THE CLIP") < user.index(plan.id) < user.index("IN THE CLIP")
+    assert '"oh no I ruined it"' in user.split("IN THE CLIP")[1]
+
+
+def test_a_clip_whose_setup_stays_outside_is_dropped_and_the_next_is_checked() -> None:
+    engine = tiger_engine()
+    answer = CritiqueAnswer(clips=[
+        verdict(0, setup_ok=False, payoff_ok=True, issues=["opens on the reaction"]),
+        verdict(1, setup_ok=True, payoff_ok=True),
+    ])  # fmt: skip
+    llm = CriticLlm(answer)
+    moments = [
+        Moment(key=0, start=112.0, end=126.0, llm_score=0.9, limits=LIMITS, moment_type="funny"),
+        Moment(key=1, start=300.0, end=320.0, llm_score=0.6, limits=LIMITS, moment_type="funny"),
+    ]
+    chosen = engine.select(moments, 1, client=llm)  # type: ignore[arg-type]
+    assert [p.moment.key for p in chosen] == [1]
+    assert len(llm.users) == 2  # the replacement was checked in a second call
+    assert [(c.key, c.passed, c.note) for c in engine.final_checks] == [
+        (0, False, "dropped: setup outside the clip"),
+        (1, True, "passed"),
+    ]
+
+
+def test_payoff_outside_and_not_worth_sharing_drop_a_clip() -> None:
+    for fields, why in (
+        ({"payoff_ok": False}, "dropped: payoff outside the clip"),
+        ({"worth_sharing": False}, "dropped: not worth sharing"),
+    ):
+        engine = tiger_engine()
+        llm = CriticLlm(CritiqueAnswer(clips=[verdict(0, **fields)]))
+        moment = Moment(key=0, start=100.0, end=114.0, llm_score=0.9, limits=LIMITS,
+                        moment_type="funny")  # fmt: skip
+        assert engine.select([moment], 1, client=llm) == []  # type: ignore[arg-type]
+        assert [c.note for c in engine.final_checks] == [why]
+
+
+def test_a_move_the_rules_refuse_does_not_save_the_clip() -> None:
+    # "next round" at 100 s is a round edge: the setup before it cannot be joined.
+    words = speech((90.0, "okay we plant on B this time"), (100.0, "next round now lets go"),
+                   (106.0, "he peeks and I hit him"), (112.0, "no way what a moment"))  # fmt: skip
+    engine = ContextEngine(VALORANT, words, 600.0)
+    setup = engine.utterances.utterances[0]
+    answer = CritiqueAnswer(clips=[verdict(
+        0, setup_ok=False, repairs=[{"action": "expand_start_to", "ref": setup.id}],
+    )])  # fmt: skip
+    moment = Moment(key=0, start=104.0, end=120.0, llm_score=0.9, limits=LIMITS,
+                    moment_type="clutch")  # fmt: skip
+    assert engine.select([moment], 1, client=CriticLlm(answer)) == []  # type: ignore[arg-type]
+    # The clip was placed and checked; the move stopped at the round edge, so it was dropped.
+    [check] = engine.final_checks
+    assert check.note == "dropped: setup outside the clip" and check.start >= 100.0
+
+
+def test_the_reserve_keeps_the_floor_when_a_clip_is_dropped() -> None:
+    answer = CritiqueAnswer(clips=[verdict(0, worth_sharing=False), verdict(1)])
+    main = [Moment(key=0, start=100.0, end=114.0, llm_score=0.9, limits=LIMITS)]
+    spare = [Moment(key=1, start=300.0, end=320.0, llm_score=0.6, limits=LIMITS, group=1)]
+    engine = tiger_engine()
+    chosen = engine.select(main, 1, client=CriticLlm(answer), reserve=spare, floor=1)  # type: ignore[arg-type]
+    assert [p.moment.key for p in chosen] == [1]
+    # Without a floor the reserve is never used.
+    engine = tiger_engine()
+    assert engine.select(main, 1, client=CriticLlm(answer), reserve=spare) == []  # type: ignore[arg-type]
+
+
+def test_a_clip_moved_into_a_better_clip_gives_way() -> None:
+    words = speech((200.0, "watch this jump over the bridge"), (206.0, "we made it"),
+                   (232.0, "now the police are here"), (262.0, "they crashed into the wall"),
+                   (268.0, "we got away"))  # fmt: skip
+    engine = ContextEngine(GENERIC, words, 600.0)
+    police = engine.utterances.utterances[2]
+    answer = CritiqueAnswer(clips=[
+        verdict(0),
+        verdict(1, setup_ok=False, repairs=[{"action": "expand_start_to", "ref": police.id}]),
+    ])  # fmt: skip
+    moments = [
+        Moment(key=0, start=200.0, end=212.0, llm_score=0.9, limits=LIMITS),
+        Moment(key=1, start=262.0, end=274.0, llm_score=0.8, limits=LIMITS),
+    ]
+    chosen = engine.select(moments, 2, client=CriticLlm(answer))  # type: ignore[arg-type]
+    assert [p.moment.key for p in chosen] == [0]
+    assert engine.final_checks[-1].note == "dropped: touches another clip after an edge move"
 
 
 # ---------- the review round with context ids ----------
@@ -220,3 +343,22 @@ def test_the_critic_may_drop_the_only_clip() -> None:
     moment = Moment(key=0, start=100.0, end=114.0, llm_score=0.9, limits=LIMITS,
                     moment_type="clutch")  # fmt: skip
     assert engine.select([moment], 1, client=CriticLlm(answer)) == []  # type: ignore[arg-type]
+
+
+def test_the_check_view_cuts_far_lines_first_and_never_the_clip() -> None:
+    words = speech(*[(float(t), f"line{t} " + "word " * 7) for t in range(60, 200, 5)])
+    engine = ContextEngine(GENERIC, words, 600.0)
+    ctx = engine.context(120.0, 140.0)
+
+    def sections(view: str) -> tuple[list[str], ...]:
+        before, rest = view.split("IN THE CLIP")
+        inside, after = rest.split("AFTER THE CLIP")
+        return tuple(re.findall(r"line\d+", part) for part in (before, inside, after))
+
+    full = describe_for_check(ctx, 120.0, 140.0)
+    small = describe_for_check(ctx, 120.0, 140.0, max_chars=len(full) - 120)
+    (b_full, in_full, a_full), (b_small, in_small, a_small) = sections(full), sections(small)
+    assert in_small == in_full == ["line120", "line125", "line130", "line135"]
+    assert b_small and b_small[-1] == b_full[-1] and b_small[0] != b_full[0]
+    assert a_small and a_small[0] == a_full[0] and a_small[-1] != a_full[-1]
+    assert "earlier lines not shown" in small and "later lines not shown" in small

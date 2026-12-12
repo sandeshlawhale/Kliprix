@@ -140,6 +140,9 @@ class CritiqueClip(BaseModel):
     id: int
     valid: bool = True
     worth_sharing: bool = True
+    # The final check (D-083): None when the answer left them out (not judged).
+    setup_ok: bool | None = None
+    payoff_ok: bool | None = None
     issues: list[str] = Field(default_factory=list)
     repairs: list[CritiqueRepair] = Field(default_factory=list)
 

@@ -13,7 +13,9 @@ The stages, for each moment:
                     (no LLM call, free: shows what the current code finds)
     last run        a candidate of the video's last real run (`candidates.json`)
     LLM draft       a clip the LLM named in round 1 (`selection_trace.json`, runs since D-082)
-    to the engine   a draft the review kept and the quality bar let through
+    to the engine   a draft the review kept and the quality bar let through (or kept in
+                    reserve for the floor)
+    final check     a clip the final check passed (D-083), after any edge move
     in a clip       a clip made by the app (whole moment or only part of it; custom clips
                     made by hand do not count)
 Nothing is downloaded, transcribed, sent to an LLM or changed in the video folders.
@@ -47,9 +49,9 @@ from app.pipeline.clip_picks import load_picks
 from app.pipeline.download import INFO_FILE_NAME, SourceInfo
 from app.pipeline.selection_trace import SELECTION_TRACE_FILE_NAME, load_trace
 
-STAGES = ("finder now", "last run", "LLM draft", "to the engine", "in a clip")
+STAGES = ("finder now", "last run", "LLM draft", "to the engine", "final check", "in a clip")
 # Review notes (select.bar_outcome) of a draft that went on to the context engine.
-SENT_ON = ("passed the bar", "used to reach the floor")
+SENT_ON = ("passed the bar", "used to reach the floor", "kept in reserve for the floor")
 CUSTOM_ORIGIN = "custom"
 # At most this many windows are named per stage on a moment's line.
 SHOWN = 2
@@ -64,8 +66,10 @@ class Stages:
     drafts: list[Window] | None
     review: list[Window] | None
     clips: list[Window] | None
+    # The final check's decisions (D-083); None for runs before it.
     # Why a stage has no record, by stage name.
     missing: dict[str, str]
+    checked: list[Window] | None = None
 
 
 @dataclass(frozen=True)
@@ -108,6 +112,13 @@ def stage_results(moment: Moment, stages: Stages) -> list[StageResult]:
         sent = [w for w in found if any(mark in w.note for mark in SENT_ON)]
         shown = sent or found
         results.append(StageResult("to the engine", bool(sent), _named(shown) if shown else "-"))
+    if stages.checked is None:
+        results.append(StageResult("final check", None, stages.missing.get("final check", "")))
+    else:
+        found = hits(moment, stages.checked)
+        passed = [w for w in found if ": passed" in w.note]
+        shown = passed or found
+        results.append(StageResult("final check", bool(passed), _named(shown) if shown else "-"))
     if stages.clips is None:
         results.append(StageResult("in a clip", None, stages.missing.get("in a clip", "")))
     else:
@@ -182,9 +193,18 @@ def load_stages(folder: Path, ffmpeg_path: str | None) -> Stages:
         missing["last run"] = "no candidates.json (the run stopped before candidates)"
     drafts: list[Window] | None = None
     review: list[Window] | None = None
+    checked: list[Window] | None = None
     trace = load_trace(folder)
     if trace.runs:
         drafts, review = [], []
+        if any(item.checked for item in trace.runs):
+            checked = [
+                Window(c.start, c.end, f"{item.origin}: {c.note}")
+                for item in trace.runs
+                for c in item.checked
+            ]
+        else:
+            missing["final check"] = "no final check recorded (runs before D-083)"
         for item in trace.runs:
             for c in item.drafts:
                 score = f", score {c.score:.2f}" if c.score is not None else ""
@@ -198,7 +218,7 @@ def load_stages(folder: Path, ffmpeg_path: str | None) -> Stages:
             if (folder / "selection.json").is_file()
             else "no selection yet"
         )
-        missing["LLM draft"] = missing["to the engine"] = why
+        missing["LLM draft"] = missing["to the engine"] = missing["final check"] = why
     picks = load_picks(folder).clips
     clips: list[Window] | None = [
         Window(p.start, p.end, f"clip #{int(index) + 1}")
@@ -208,7 +228,7 @@ def load_stages(folder: Path, ffmpeg_path: str | None) -> Stages:
     if not picks:
         clips = None
         missing["in a clip"] = "no clip_picks.json (no clips yet, or made before D-071)"
-    return Stages(now, run, drafts, review, clips, missing)
+    return Stages(now, run, drafts, review, clips, missing, checked)
 
 
 # ---------- commands ----------

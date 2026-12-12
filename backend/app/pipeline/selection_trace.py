@@ -30,8 +30,9 @@ class TraceClip(BaseModel):
 class TraceRun(BaseModel):
     """One selection run. `drafts`: every clip the LLM named in round 1 (its own times);
     `pool`: the drafts kept for the review (repaired times, best first); `review`: each pool
-    clip after the review with its verdict and quality-bar outcome; `chosen`: the clips the
-    context engine placed (final times)."""
+    clip after the review with its verdict and quality-bar outcome; `checked`: what the final
+    check (D-083) decided about each clip it judged (times after any edge move); `chosen`:
+    the clips the context engine placed (final times)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -40,6 +41,7 @@ class TraceRun(BaseModel):
     drafts: list[TraceClip] = Field(default_factory=list)
     pool: list[TraceClip] = Field(default_factory=list)
     review: list[TraceClip] = Field(default_factory=list)
+    checked: list[TraceClip] = Field(default_factory=list)
     chosen: list[TraceClip] = Field(default_factory=list)
 
 

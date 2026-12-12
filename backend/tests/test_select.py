@@ -5,7 +5,7 @@ from pathlib import Path
 
 from app.config import AUTO_CLIP_MIN_S, CLIP_QUALITY_MIN, SPEECH_FLOOR
 from app.core.errors import AppError, ErrorCode
-from app.llm.schemas import LlmClip, SelectionAnswer, TitleAnswer, TitleText
+from app.llm.schemas import CritiqueAnswer, LlmClip, SelectionAnswer, TitleAnswer, TitleText
 from app.pipeline.candidates import Candidate, SignalScores
 from app.pipeline.context.strategies import GENERIC
 from app.pipeline.select import (
@@ -276,19 +276,23 @@ def test_select_more_lists_clips_already_made() -> None:
 
 
 class FakeClient:
-    """Answers the selection call with `answer` and the title step (D-043) with a title per
-    clip, or fails the title step when `titles_fail`."""
+    """Answers the selection call with `answer`, the title step (D-043) with a title per
+    clip (or fails it when `titles_fail`) and the final check (D-083) with no verdict."""
 
     def __init__(self, answer: SelectionAnswer, titles_fail: bool = False) -> None:
         self.answer = answer
         self.titles_fail = titles_fail
         self.calls = 0
         self.title_calls = 0
+        self.check_calls = 0
         self.last_user = ""
         self.last_title_user = ""
 
     def complete_json(self, system: str, user: str, schema: object, temperature: float) -> object:
         assert temperature == 0.3
+        if schema is CritiqueAnswer:
+            self.check_calls += 1
+            return CritiqueAnswer(clips=[])
         if schema is TitleAnswer:
             self.title_calls += 1
             self.last_title_user = user
@@ -519,3 +523,45 @@ def test_floor_fills_only_with_good_enough_clips() -> None:
     assert with_floor([0.9, 0.8, 0.75], [0.6], 5, score) == [0.9, 0.8, 0.75]
     # Never more than the clips wanted.
     assert with_floor([], [0.6, 0.55], 1, score) == [0.6]
+
+
+class DroppingClient(FakeClient):
+    """The final check (D-083) says clip 0 is not worth sharing; other clips pass."""
+
+    def complete_json(self, system: str, user: str, schema: object, temperature: float) -> object:
+        if schema is CritiqueAnswer:
+            self.check_calls += 1
+            ids = [int(line.split()[1].rstrip(":")) for line in user.splitlines()
+                   if line.startswith("Clip ")]  # fmt: skip
+            return CritiqueAnswer.model_validate({"clips": [
+                {"id": i, "worth_sharing": i != 0, "setup_ok": True, "payoff_ok": True}
+                for i in ids
+            ]})  # fmt: skip
+        return super().complete_json(system, user, schema, temperature)
+
+
+def test_a_clip_the_final_check_drops_is_replaced_from_the_reserve() -> None:
+    """D-083: the best clip fails the final check; the next best (under the bar, in reserve
+    for the floor) is checked and made instead; the trace keeps both decisions."""
+    answer = SelectionAnswer(
+        clips=[
+            llm(candidate_id=0, start=110.0, end=150.0, score=0.95, title="Great one"),
+            llm(candidate_id=2, start=510.0, end=550.0, score=0.65, title="Next one"),
+            llm(candidate_id=3, start=710.0, end=750.0, score=0.3, title="Weak one"),
+        ]
+    )
+    fake = DroppingClient(answer)
+    trace = TraceRun(origin="more clips")
+    clips = select_more(
+        FACTS, CANDIDATES, transcript(), [], count=1, extended=False,
+        client=fake, trace=trace,  # type: ignore[arg-type]
+    )  # fmt: skip
+    assert [(c.title, c.verdict) for c in clips] == [("Next one", BELOW_BAR)]
+    assert fake.check_calls == 2
+    assert [r.note for r in trace.review] == [
+        "no review; passed the bar",
+        "no review; kept in reserve for the floor",
+        "no review; not used",
+    ]
+    assert [c.note for c in trace.checked] == ["dropped: not worth sharing", "passed"]
+    assert [(c.start, c.end) for c in trace.chosen] == [(c.start, c.end) for c in clips]

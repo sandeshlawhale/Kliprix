@@ -17,6 +17,10 @@ import numpy as np
 
 from app.config import (
     CONTEXT_ZONE_S,
+    CRITIC_AFTER_LINES,
+    CRITIC_BEFORE_LINES,
+    CRITIC_CLIP_LINES,
+    LLM_LINE_MAX_CHARS,
     REVIEW_DULL_MIN,
     REVIEW_DULL_ROWS,
     REVIEW_STEP_S,
@@ -253,9 +257,7 @@ def zone_for(start: float, end: float, duration_s: float) -> tuple[float, float]
     return float(max(0, int(start - CONTEXT_ZONE_S))), min(duration_s, end + CONTEXT_ZONE_S)
 
 
-def describe_context(ctx: ClipContext, limit: int = 40) -> str:
-    """The ids block the LLM answers with: utterances and events of the zone, and what is
-    known about the structure (D-050)."""
+def _structure_lines(ctx: ClipContext) -> list[str]:
     lines = [f"Game: {ctx.strategy.label}"]
     if ctx.strategy.detects_rounds:
         rounds = [b for b in ctx.boundaries if b.kind == "round"]
@@ -269,6 +271,84 @@ def describe_context(ctx: ClipContext, limit: int = 40) -> str:
     others = [b for b in ctx.boundaries if b.kind != "round"]
     if others:
         lines.append("Scene edges: " + "; ".join(f"{b.t:.0f} s ({b.reason})" for b in others))
+    return lines
+
+
+def describe_for_check(
+    ctx: ClipContext,
+    start: float,
+    end: float,
+    parts: Sequence[tuple[float, float]] = (),
+    max_chars: int = 0,
+) -> str:
+    """The final check's view of one clip (D-083): what is said and seen before it, in it
+    (all a viewer gets) and after it, each line with its id, so edge moves name an id. A
+    montage plays only its `parts`; lines in the gaps it skips are marked. Over `max_chars`
+    the lines farthest from the clip go first; the clip's own lines are never cut."""
+    played = list(parts) or [(start, end)]
+    low, high = min(p[0] for p in played), max(p[1] for p in played)
+    items: list[tuple[float, float, str]] = [
+        (u.start, u.end, f'{u.id} [{u.start:.1f}-{u.end:.1f} s] "{u.text}"')
+        for u in ctx.utterances.between(ctx.zone_start, ctx.zone_end)
+    ]
+    items += [
+        (e.t, e.end, f"{e.id} [{e.t:.0f}-{e.end:.0f} s] {e.kind}: {e.label} ({e.source})")
+        for e in ctx.events
+    ]
+    items.sort(key=lambda item: (item[0], item[1]))
+    before: list[str] = []
+    inside: list[str] = []
+    after: list[str] = []
+    for first, last, text in items:
+        # An instant (an event without length) counts when it falls inside a played part.
+        if any((first < b and last > a) or (first == last and a <= first <= b) for a, b in played):
+            inside.append(text)
+        elif last <= low:
+            before.append(text)
+        elif first >= high:
+            after.append(text)
+        else:
+            inside.append(f"{text} (skipped: the montage leaves this gap out)")
+    head = _structure_lines(ctx)
+    shown_before = before[-CRITIC_BEFORE_LINES:]
+    shown_after = after[:CRITIC_AFTER_LINES]
+    shown_inside = inside[:CRITIC_CLIP_LINES]
+    if max_chars > 0:
+        # Room for the section titles and notes, then the oldest line before the clip or the
+        # last line after it goes, whichever side has more.
+        fixed = _size(head) + _size(shown_inside) + 300
+        while shown_before or shown_after:
+            if fixed + _size(shown_before) + _size(shown_after) <= max_chars:
+                break
+            if len(shown_before) >= len(shown_after):
+                shown_before = shown_before[1:]
+            else:
+                shown_after = shown_after[:-1]
+    lines = head
+    lines.append("BEFORE THE CLIP (the viewer does not see this):")
+    if len(before) > len(shown_before):
+        lines.append(f"(... {len(before) - len(shown_before)} earlier lines not shown)")
+    lines += shown_before or ["(nothing known)" if not before else "(none shown)"]
+    lines.append("IN THE CLIP (all the viewer sees):")
+    lines += shown_inside or ["(no speech and no event found)"]
+    if len(inside) > len(shown_inside):
+        lines.append(f"(... {len(inside) - len(shown_inside)} more lines in the clip)")
+    lines.append("AFTER THE CLIP (the viewer does not see this):")
+    lines += shown_after or ["(nothing known)" if not after else "(none shown)"]
+    if len(after) > len(shown_after):
+        lines.append(f"(... {len(after) - len(shown_after)} later lines not shown)")
+    return "\n".join(lines)
+
+
+def _size(lines: Sequence[str]) -> int:
+    """Characters the lines take in a prompt, each cut to LLM_LINE_MAX_CHARS."""
+    return sum(min(len(line), LLM_LINE_MAX_CHARS) + 1 for line in lines)
+
+
+def describe_context(ctx: ClipContext, limit: int = 40) -> str:
+    """The ids block the LLM answers with: utterances and events of the zone, and what is
+    known about the structure (D-050)."""
+    lines = _structure_lines(ctx)
     utterances = ctx.utterances.between(ctx.zone_start, ctx.zone_end)
     if utterances:
         lines.append("Utterances:")

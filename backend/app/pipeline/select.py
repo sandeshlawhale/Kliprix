@@ -939,47 +939,60 @@ def finish(
     if reviewer is None:
         passed = [d for d in drafts if passes(d)]
         chosen_drafts = with_floor(passed, drafts, count, llm_score)
+        # D-083: the next best clips under the bar wait in reserve, in case the final check
+        # drops clips and fewer than the floor are left.
+        spare = in_reserve(chosen_drafts, drafts, llm_score)
         pool = [
             d.model_copy(update={"verdict": NO_REVIEW if d in passed else BELOW_BAR})
-            for d in chosen_drafts
+            for d in [*chosen_drafts, *spare]
         ]
         if trace is not None:
             trace.review = [
                 TraceClip(start=d.start, end=d.end, score=llm_score(d),
-                          note=f"{NO_REVIEW}; {bar_outcome(d in passed, d in chosen_drafts)}")
+                          note=f"{NO_REVIEW}; "
+                               f"{bar_outcome(d in passed, d in chosen_drafts, d in spare)}")
                 for d in drafts
             ]  # fmt: skip
-        moments = [
+        every = [
             Moment(key=i, start=c.start, end=c.end, llm_score=c.score,
                    group=0 if c.from_llm and c.verdict == NO_REVIEW else 1,
                    limits=_limits(c, AUTO_CLIP_MIN_S), moment_type=c.moment_type,
                    setup_at=c.setup_at)
             for i, c in enumerate(pool)
         ]  # fmt: skip
+        moments, reserve = every[: len(chosen_drafts)], every[len(chosen_drafts) :]
     else:
         reviewed = review_pool(drafts, count, facts, transcript, client, reviewer, engine)
         usable = [e for e in reviewed if e.tier != DROPPED_TIER]
         good = [e for e in usable if passes(e.clip)]
         entries = with_floor(good, usable, count, lambda e: llm_score(e.clip))
+        extra = in_reserve(entries, usable, lambda e: llm_score(e.clip))
         if trace is not None:
             trace.review = [
                 TraceClip(start=e.clip.start, end=e.clip.end, score=llm_score(e.clip),
-                          note=f"{VERDICTS[e.tier]}; {bar_outcome(e in good, e in entries)}")
+                          note=f"{VERDICTS[e.tier]}; "
+                               f"{bar_outcome(e in good, e in entries, e in extra)}")
                 for e in reviewed
             ]  # fmt: skip
         pool = [
             entry.clip.model_copy(
                 update={"verdict": VERDICTS[entry.tier] if entry in good else BELOW_BAR}
             )
-            for entry in entries
+            for entry in [*entries, *extra]
         ]
-        moments = [
+        every = [
             entry.moment(i) if entry in good else replace(entry.moment(i), group=1)
-            for i, entry in enumerate(entries)
+            for i, entry in enumerate([*entries, *extra])
         ]
-    chosen = engine.select(moments, count, taken, client, facts.title)
+        moments, reserve = every[: len(entries)], every[len(entries) :]
+    chosen = engine.select(
+        moments, count, taken, client, facts.title, reserve=reserve, floor=CLIP_FLOOR
+    )
     clips = [_placed_clip(pool[item.moment.key], item) for item in chosen]
     if trace is not None:
+        trace.checked = [
+            TraceClip(start=c.start, end=c.end, note=c.note) for c in engine.final_checks
+        ]
         trace.chosen = [
             TraceClip(start=c.start, end=c.end, score=c.score, note=c.verdict) for c in clips
         ]
@@ -1005,11 +1018,13 @@ VERDICTS = {
 BELOW_BAR = "below the quality bar (floor)"
 
 
-def bar_outcome(passed: bool, used: bool) -> str:
+def bar_outcome(passed: bool, used: bool, spare: bool = False) -> str:
     """The quality bar's outcome for one reviewed clip, in the trace's words (D-082)."""
     if passed:
         return "passed the bar"
-    return "used to reach the floor" if used else "not used"
+    if used:
+        return "used to reach the floor"
+    return "kept in reserve for the floor" if spare else "not used"
 
 
 _Item = TypeVar("_Item")
@@ -1034,6 +1049,17 @@ def with_floor(
     if others:
         logger.info("quality floor: %s clip(s) below the bar added", len(others))
     return [*passed, *others]
+
+
+def in_reserve(
+    used: Sequence[_Item], usable: Sequence[_Item], score: Callable[[_Item], float]
+) -> list[_Item]:
+    """The usable clips not chosen yet whose score reaches CLIP_FLOOR_SCORE_MIN, best first
+    (D-083): the engine takes them only to keep the floor when the final check drops clips."""
+    return sorted(
+        (item for item in usable if item not in used and score(item) >= CLIP_FLOOR_SCORE_MIN),
+        key=lambda item: -score(item),
+    )
 
 
 def llm_score(clip: SelectionClip) -> float:

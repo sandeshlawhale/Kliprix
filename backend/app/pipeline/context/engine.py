@@ -1,7 +1,7 @@
 """The contextual clipping engine (D-050): from highlight candidates to coherent clips.
 
     candidate -> context reconstruction -> moment template -> boundary resolution
-              -> validation -> deterministic repair -> (critic for soft issues) -> ranking
+              -> validation -> deterministic repair -> ranking -> final check (D-083)
 
 Every chosen clip passed the quality gate; clips that cannot be repaired are rejected, and
 fewer good clips beat a full set of broken ones.
@@ -11,13 +11,16 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from app.config import (
+    CLIP_EXTENDED_MAX_S,
     CLIP_MIN_GAP_S,
     CLIP_SCORE_MIN,
+    CRITIC_EDGE_SLACK_S,
     CRITIC_ENABLED,
     CRITIC_MAX_CLIPS,
+    CRITIC_ROUNDS,
     DUPLICATE_WORD_SHARE,
     MONTAGE_GAP_MIN_S,
     MONTAGE_SETUP_MAX_S,
@@ -26,7 +29,7 @@ from app.config import (
 )
 from app.llm.client import LlmClient
 from app.pipeline.context.boundaries import Core, Hints, Limits, Resolution, find_core, resolve
-from app.pipeline.context.critic import critique
+from app.pipeline.context.critic import CheckClip, Verdict, critique
 from app.pipeline.context.montage import plan
 from app.pipeline.context.quality import Defect, Issue, Repaired, repair
 from app.pipeline.context.scoring import Factors, factors, word_overlap
@@ -60,8 +63,15 @@ def _kept(fixed: Repaired, moment: Moment) -> float:
     return max(0.0, min(fixed.end, moment.end) - max(fixed.start, moment.start)) / length
 
 
-# Soft defects that send a clip to the critic.
-CRITIC_DEFECTS = frozenset({Defect.PAYOFF_UNVERIFIED, Defect.DANGLING_END})
+@dataclass(frozen=True)
+class FinalCheck:
+    """What the final check (D-083) decided about one clip, for the selection trace."""
+
+    key: int
+    start: float
+    end: float
+    passed: bool
+    note: str
 
 
 @dataclass(frozen=True)
@@ -138,6 +148,8 @@ class ContextEngine:
         self.ids = EventIds()
         self._screen, self._events, self._text = screen, events, text
         self._contexts: dict[tuple[float, float, int], ClipContext] = {}
+        # Every final-check decision of this selection, in order (D-082 trace).
+        self.final_checks: list[FinalCheck] = []
 
     # ----- context -----
 
@@ -355,21 +367,23 @@ class ContextEngine:
         return [w.text.strip().lower() for w in self.utterances.words if start <= w.start < end]
 
     def pick(
-        self, placed: Sequence[Placed], count: int, taken: Sequence[tuple[float, float]] = ()
+        self,
+        placed: Sequence[Placed],
+        count: int,
+        taken: Sequence[tuple[float, float]] = (),
+        already: Sequence[Placed] = (),
     ) -> list[Placed]:
         """At most `count` clips: editorial group first, then score; no overlap, no clip
-        within the minimum gap of another or of `taken`, no duplicates, no clip under
-        CLIP_SCORE_MIN. Clips the reviewer dropped (group 2) are never used, and open slots
-        stay open (D-071, replaces D-060's fill)."""
+        within the minimum gap of another, of `taken` or of a clip `already` chosen, no
+        duplicates, no clip under CLIP_SCORE_MIN. Clips the reviewer dropped (group 2) are
+        never used, and open slots stay open (D-071, replaces D-060's fill)."""
         chosen: list[Placed] = []
-        pool = sorted(
-            (p for p in placed if p.moment.group in (0, 1)),
-            key=lambda p: (p.moment.group, -p.score, p.moment.key),
-        )
+        pool = sorted((p for p in placed if p.moment.group in (0, 1)), key=_rank)
         for item in pool:
             if len(chosen) >= count:
                 break
-            windows = [(c.start, c.end) for c in chosen] + list(taken)
+            others = [*already, *chosen]
+            windows = [(c.start, c.end) for c in others] + list(taken)
             if any(
                 item.start < high + CLIP_MIN_GAP_S and item.end > low - CLIP_MIN_GAP_S
                 for low, high in windows
@@ -377,7 +391,7 @@ class ContextEngine:
                 continue
             words = self._words(item.start, item.end)
             overlap = max(
-                (word_overlap(words, self._words(c.start, c.end)) for c in chosen), default=0.0
+                (word_overlap(words, self._words(c.start, c.end)) for c in others), default=0.0
             )
             if overlap >= DUPLICATE_WORD_SHARE:
                 logger.info("context duplicate dropped %s", item.moment.key)
@@ -406,62 +420,183 @@ class ContextEngine:
         taken: Sequence[tuple[float, float]] = (),
         client: LlmClient | None = None,
         title: str = "",
+        reserve: Sequence[Moment] = (),
+        floor: int = 0,
     ) -> list[Placed]:
+        """The clips, best first. `reserve` moments (under the quality bar) are used only to
+        keep at least `floor` clips. With a `client`, every chosen clip passes the final check
+        (D-083): a clip whose setup or payoff lies outside it gets its edges moved there by
+        id, or is dropped and the next clip is checked in its place (at most CRITIC_ROUNDS
+        calls); a clip not worth sharing is dropped. A failed call changes nothing."""
         placed = [p for p in (self.place(m) for m in moments) if p is not None]
-        chosen = self.pick(placed, count, taken)
+        spare = [p for p in (self.place(m) for m in reserve) if p is not None]
+        chosen = self._refill(placed, spare, [], set(), count, floor, taken)
         if client is None or not CRITIC_ENABLED:
             return chosen
-        flagged = [p for p in chosen if p.defects & CRITIC_DEFECTS][:CRITIC_MAX_CLIPS]
-        if not flagged:
-            return chosen
-        verdicts = critique(
-            client,
-            title,
-            self.strategy.guidance,
-            [
-                (
-                    p.moment.key,
-                    p.start,
-                    p.end,
-                    p.template.shape,
-                    [f"{i.defect.value}: {i.detail}" for i in p.issues],
-                    p.ctx,
-                )
-                for p in flagged
-            ],
-        )
+        checked: set[int] = set()
         dropped: set[int] = set()
-        for item in flagged:
-            verdict = verdicts.get(item.moment.key)
-            if verdict is None:
+        for _ in range(CRITIC_ROUNDS):
+            todo = [p for p in chosen if p.moment.key not in checked]
+            if not todo:
+                break
+            checked |= {p.moment.key for p in todo}
+            failed = self._check(client, title, todo, chosen, taken)
+            if not failed:
                 continue
-            if verdict.start is not None or verdict.end is not None:
-                again = repair(
-                    item.resolution,
-                    item.ctx,
-                    item.moment.limits,
-                    verdict.start if verdict.start is not None else item.start,
-                    verdict.end if verdict.end is not None else item.end,
-                )
-                if again.ok:
-                    item.start, item.end, item.issues = again.start, again.end, again.issues
-                    item.notes.append("edges moved by the critic")
-                    self.plan_parts(item)
-                    item.factors = factors(
-                        item.start,
-                        item.end,
-                        item.resolution,
-                        item.ctx,
-                        item.issues,
-                        item.moment.llm_score,
-                    )
-                    item.score = round(item.factors.total(), 3)
-                else:
-                    item.notes.append("critic's edge move refused by the rules")
-            item.notes += [f"critic: {issue}" for issue in verdict.issues]
-            if not verdict.worth_sharing and not verdict.valid:
-                dropped.add(item.moment.key)
+            dropped |= failed
+            kept = [p for p in chosen if p.moment.key not in dropped]
+            chosen = kept + self._refill(placed, spare, kept, dropped, count, floor, taken)
+        unchecked = [p for p in chosen if p.moment.key not in checked]
+        if unchecked:
+            logger.info("final check: %s clip(s) left unchecked, not used", len(unchecked))
+            chosen = [p for p in chosen if p.moment.key in checked]
         if dropped:
-            logger.info("critic dropped %s", sorted(dropped))
-            return self.pick([p for p in placed if p.moment.key not in dropped], count, taken)
-        return chosen
+            logger.info("final check dropped %s", sorted(dropped))
+        return sorted(chosen, key=_rank)
+
+    def _refill(
+        self,
+        placed: Sequence[Placed],
+        spare: Sequence[Placed],
+        kept: Sequence[Placed],
+        dropped: set[int],
+        count: int,
+        floor: int,
+        taken: Sequence[tuple[float, float]],
+    ) -> list[Placed]:
+        """Clips for the slots `kept` leaves open: the regular ones first, then the reserve
+        only up to `floor` (D-081)."""
+        used = {p.moment.key for p in kept} | dropped
+        more = self.pick(
+            [p for p in placed if p.moment.key not in used], count - len(kept), taken, kept
+        )
+        missing = min(floor, count) - len(kept) - len(more)
+        if missing > 0 and spare:
+            more += self.pick(
+                [p for p in spare if p.moment.key not in used], missing, taken, [*kept, *more]
+            )
+        return more
+
+    def _check(
+        self,
+        client: LlmClient,
+        title: str,
+        todo: Sequence[Placed],
+        chosen: Sequence[Placed],
+        taken: Sequence[tuple[float, float]],
+    ) -> set[int]:
+        """Judge `todo` (D-083) and return the keys of the clips to drop. Edges move where the
+        check asks and the rules allow; a clip whose edges moved into another clip, or into a
+        clip already made, gives way to the better one."""
+        failed: set[int] = set()
+        moved: set[int] = set()
+        for first in range(0, len(todo), CRITIC_MAX_CLIPS):
+            batch = todo[first : first + CRITIC_MAX_CLIPS]
+            verdicts = critique(
+                client,
+                title,
+                self.strategy.guidance,
+                [
+                    CheckClip(
+                        p.moment.key, p.start, p.end, p.parts, p.template.shape,
+                        [f"{i.defect.value}: {i.detail}" for i in p.issues], p.ctx,
+                    )
+                    for p in batch
+                ],
+            )  # fmt: skip
+            for item in batch:
+                verdict = verdicts.get(item.moment.key)
+                if verdict is None:
+                    self._record(item, True, "not judged (no answer), kept")
+                    continue
+                start, end = item.start, item.end
+                setup_fixed, payoff_fixed = self._apply(item, verdict)
+                if (item.start, item.end) != (start, end):
+                    moved.add(item.moment.key)
+                item.notes += [f"critic: {issue}" for issue in verdict.issues]
+                reasons = []
+                if not verdict.worth_sharing:
+                    reasons.append("not worth sharing")
+                if verdict.setup_ok is False and not setup_fixed:
+                    reasons.append("setup outside the clip")
+                if verdict.payoff_ok is False and not payoff_fixed:
+                    reasons.append("payoff outside the clip")
+                if reasons:
+                    failed.add(item.moment.key)
+                    item.notes.append("final check dropped it: " + ", ".join(reasons))
+                    self._record(item, False, "dropped: " + ", ".join(reasons))
+                else:
+                    fixed = [
+                        name
+                        for name, done in (("setup", setup_fixed), ("payoff", payoff_fixed))
+                        if done
+                    ]
+                    self._record(
+                        item, True, "passed" + (f" after moving to the {' and '.join(fixed)}"
+                                                if fixed else "")
+                    )  # fmt: skip
+        if moved:
+            windows = list(taken)
+            for item in sorted(chosen, key=_rank):
+                if item.moment.key in failed:
+                    continue
+                if any(
+                    item.start < high + CLIP_MIN_GAP_S and item.end > low - CLIP_MIN_GAP_S
+                    for low, high in windows
+                ):
+                    failed.add(item.moment.key)
+                    # It may have passed the check this round: only the drop is kept.
+                    self.final_checks = [
+                        c for c in self.final_checks if c.key != item.moment.key or not c.passed
+                    ]
+                    self._record(item, False, "dropped: touches another clip after an edge move")
+                    continue
+                windows.append((item.start, item.end))
+        return failed
+
+    def _apply(self, item: Placed, verdict: Verdict) -> tuple[bool, bool]:
+        """Move the clip's edges where the check asked, through the rules (up to the extended
+        length: a clip may grow to hold its setup). Returns whether the start now reaches
+        back to the setup and the end on to the payoff."""
+        if verdict.start is None and verdict.end is None:
+            return False, False
+        start, end = item.start, item.end
+        limits = replace(
+            item.moment.limits, max_s=max(item.moment.limits.max_s, CLIP_EXTENDED_MAX_S)
+        )
+        again = repair(
+            item.resolution,
+            item.ctx,
+            limits,
+            verdict.start if verdict.start is not None else start,
+            verdict.end if verdict.end is not None else end,
+        )
+        if not again.ok:
+            item.notes.append("critic's edge move refused by the rules")
+            return False, False
+        item.start, item.end, item.issues = again.start, again.end, again.issues
+        item.notes.append("edges moved by the critic")
+        self.plan_parts(item)
+        item.factors = factors(
+            item.start, item.end, item.resolution, item.ctx, item.issues, item.moment.llm_score
+        )
+        item.score = round(item.factors.total(), 3)
+        setup_fixed = (
+            verdict.start is not None
+            and again.start < start - 0.5
+            and again.start <= verdict.start + CRITIC_EDGE_SLACK_S
+        )
+        payoff_fixed = (
+            verdict.end is not None
+            and again.end > end + 0.5
+            and again.end >= verdict.end - CRITIC_EDGE_SLACK_S
+        )
+        return setup_fixed, payoff_fixed
+
+    def _record(self, item: Placed, passed: bool, note: str) -> None:
+        self.final_checks.append(FinalCheck(item.moment.key, item.start, item.end, passed, note))
+
+
+def _rank(item: Placed) -> tuple[int, float, int]:
+    """The editorial order: group, then score, then the caller's order."""
+    return item.moment.group, -item.score, item.moment.key
