@@ -44,10 +44,6 @@ export function parseTime(text: string): number | null {
   return numbers.reduce((total, n) => total * 60 + n, 0);
 }
 
-export function localDateTime(iso: string): string {
-  return new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
-}
-
 export const STYLE_LABELS = { pop: "Pop", karaoke: "Karaoke", boxed: "Boxed" } as const;
 
 /** Clip length, language, crop and blur are decided by Kliprix, so only these are shown. */

@@ -72,11 +72,8 @@ REPAIRABLE = frozenset(
         Defect.DEAD_AIR_END,
     }
 )
-# Judged by the score and, when enabled, the critic.
-SOFT = frozenset({
-    Defect.PAYOFF_UNVERIFIED, Defect.DANGLING_END, Defect.MOSTLY_SILENT,
-    Defect.CUT_AT_STRUCTURE,
-})  # fmt: skip
+# Every other defect (payoff unverified, dangling end, mostly silent, cut at structure) is
+# judged by the score and, when enabled, the critic.
 
 
 @dataclass(frozen=True)

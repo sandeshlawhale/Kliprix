@@ -28,7 +28,6 @@ THUMBNAIL_QUALITY = 3
 # Background: the clip scaled to cover the canvas, blurred, darkened. The blur runs on a
 # frame this many times smaller (same look, far less CPU), so the radius is divided too.
 BG_BRIGHTNESS = -0.1
-BLUR_DEFAULT = 30
 BLUR_MAX = 60
 BG_BLUR_DOWNSCALE = 4
 BG_BLUR_POWER = 2
@@ -63,9 +62,6 @@ TITLE_SHADOW = 3
 TITLE_FADE_MS = 250
 TITLE_MIN_CENTER_Y = 150
 TITLE_GAP = 110
-# Line height as a multiple of the font size (for placing a 2-line title).
-LINE_HEIGHT = 1.15
-
 # Captions.
 CAPTION_FONT = "Montserrat ExtraBold"
 CAPTION_FONT_FILE = "Montserrat-ExtraBold.ttf"
@@ -85,7 +81,6 @@ CAPTION_LINGER_S = 0.3
 # Captions stay at least 30% above the bottom (owner, D-052): center at most 70% down.
 CAPTION_MAX_CENTER_Y = 1344
 CAPTION_GAP = 130
-BOTTOM_SAFE = 160
 
 # Colors.
 TEXT_COLOR = "#FFFFFF"

@@ -1,5 +1,5 @@
 """One clip from source to MP4: cut -> face crop -> captions -> render -> thumbnail
-(docs/04 stages 9-12). Used by the job runner and the `render_clip` dev CLI.
+(docs/04 stages 9-12). Used by the job runner.
 
 `work/<clip>/` keeps `cut.mp4` (clip + handles), `crop.mp4` and `crop.json` (the crop
 decision for that cut), so edits inside the handles re-render without cutting again.

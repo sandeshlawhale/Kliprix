@@ -1,4 +1,4 @@
-# Lint, type checks and tests for backend and frontend (docs/12, M10).
+# Lint, type checks and tests for backend and frontend.
 name: CI
 
 on:

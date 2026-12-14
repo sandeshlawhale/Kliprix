@@ -679,8 +679,6 @@ MINECRAFT = GameStrategy(
     ),
 )
 
-STRATEGIES: dict[str, GameStrategy] = {s.name: s for s in (GENERIC, VALORANT, GTA, MINECRAFT)}
-
 
 def detect_strategy(
     title: str, channel: str | None = None, texts: Sequence[str] = ()

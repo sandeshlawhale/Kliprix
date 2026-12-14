@@ -14,12 +14,6 @@ from dataclasses import dataclass, field
 
 from app.config import LLM_LINE_MAX_CHARS, LLM_PROMPT_MAX_CHARS
 
-SELECT_PROMPT_VERSION = 7
-TITLE_PROMPT_VERSION = 1
-REVIEW_PROMPT_VERSION = 4
-CRITIC_PROMPT_VERSION = 1
-TRANSLITERATE_PROMPT_VERSION = 1
-
 NO_SPEECH = "NO SPEECH DETECTED"
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 # Transcript lines from one candidate region that fit in the prompt; more are cut.

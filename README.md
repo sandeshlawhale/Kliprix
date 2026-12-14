@@ -141,8 +141,8 @@ Open http://127.0.0.1:3000. Not recommended on 4 GB RAM machines.
 
 ## Development
 
-- `backend/` – FastAPI (Python), `frontend/` – Next.js, `scripts/` – launcher, `docs/` – specs.
-- Read `docs/00-README-FOR-AI.md` before contributing.
+- `backend/` – FastAPI (Python), `frontend/` – Next.js, `scripts/` – launcher, `docs/PROGRESS.md` – where the work stands.
+- AI agents: read `CLAUDE.md` (same as `AGENTS.md`) before contributing.
 - Checks (CI runs the same):
   ```
   cd backend && .venv/Scripts/ruff.exe check . && .venv/Scripts/mypy.exe && .venv/Scripts/python.exe -m pytest
